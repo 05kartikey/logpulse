@@ -8,3 +8,4 @@ scikit-learn
 groq
 google-genai
 python-dotenv
+altair

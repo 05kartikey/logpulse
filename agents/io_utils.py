@@ -33,5 +33,5 @@ def load_df(path: str) -> pd.DataFrame:
         return pd.read_parquet(p)
     alt = p.with_suffix(".csv")
     if alt.exists():
-        return pd.read_csv(alt)
+        return pd.read_csv(alt, low_memory=False)
     raise FileNotFoundError(f"{path} not found. Run the previous agent first.")

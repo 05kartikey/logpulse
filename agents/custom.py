@@ -11,7 +11,8 @@ A metric definition (spec) says:
                 direction (up / down / both) and an optional fixed threshold
 
 For every window the value is compared with the mean and std of the previous N windows (past only),
-so the "normal" level is learned from the data. A window is anomalous when it is >= sigma above
+so the "normal" level is learned from the data. Until N/3 past windows exist (start of the log, short
+logs), the median and MAD of the whole series are used instead. A window is anomalous when it is >= sigma above
 (or below) that baseline in k of the last 3 windows, or >= 2*sigma once, or crosses the fixed threshold.
 Neighbouring anomalous windows merge into episodes with a reason, an early "first rise" signal and
 evidence log lines. Labels are never used.
@@ -192,6 +193,14 @@ def compute(logs: pd.DataFrame, spec: dict | None) -> dict:
         minp = max(3, min(10, n // 3))
         mu = past.rolling(n, min_periods=minp).mean()
         sd = past.rolling(n, min_periods=minp).std()
+        # Warm-up: until enough past windows exist, compare with the robust level of the whole series
+        # (median and MAD), so early spikes and short logs are not silently skipped.
+        vals = df["value"].dropna()
+        if len(vals) >= 5:
+            med = float(vals.median())
+            mad = float((vals - med).abs().median()) * 1.4826
+            mu = mu.fillna(med)
+            sd = sd.fillna(mad if mad > 0 else float(vals.std() or 0))
         floor = {"count": 1.0, "rate": 0.01}.get(measure, max(1e-9, 0.05 * float(np.nanstd(df["value"])) or 1e-9))
         denom = np.maximum.reduce([sd.fillna(0).to_numpy(), 0.1 * np.abs(mu.fillna(0).to_numpy()),
                                    np.full(len(df), floor)])

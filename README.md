@@ -36,10 +36,11 @@ Quick test on the small sample instead: `python -m agents.parser data/raw/loghub
 ## Run
 
 ```bash
-python run_pipeline.py          # parser -> metrics (Supervisor, LangGraph)
-streamlit run app.py            # dashboard
+python run_pipeline.py                 # parser -> metrics -> anomaly -> validate -> log_report (LangGraph)
+python run_pipeline.py <file|folder>   # same agents on any other log
+streamlit run app.py                   # dashboard: pick any dataset in the sidebar
 ```
-Each agent also runs alone: `python -m agents.parser`, `python -m agents.metrics`.
+Each agent also runs alone, e.g. `python -m agents.parser`, `python -m agents.log_report`, `python -m agents.custom`.
 
 ## Agents and files (data contract)
 
@@ -50,6 +51,8 @@ Each agent also runs alone: `python -m agents.parser`, `python -m agents.metrics
 | Metrics (`agents/metrics.py`) | P3 | `logs.parquet` | `windows.parquet`, `instance_features.parquet`, `summary.json` |
 | Anomaly (`agents/anomaly.py`) | P4 | `windows.parquet`, `instance_features.parquet`, `logs.parquet` | `anomalies.json` |
 | Validate (`agents/validate.py`) | P4 | `anomalies.json`, labels | `validation.json` |
+| Log report (`agents/log_report.py`) | P5 | `logs`, `windows`, `summary.json`, `anomalies.json` | `log_analysis_report.json`, `.md` (health, service status, early warnings) |
+| Custom analysis (`agents/custom.py`) | P3 | `logs.parquet`, metric definitions in `data/custom_metrics.json` | `custom_anomalies.json` (also the Custom Analysis tab) |
 | Insights (`agents/insights.py`) | P5 | `anomalies.json`, `summary.json`, `validation.json` | `insights.md` (Groq → Gemini → offline) |
 
 Every agent exposes `run(state: dict) -> dict`. Add a new agent's name to `NODES` in `run_pipeline.py`.
@@ -82,9 +85,9 @@ duration_s, and `cnt_<template_id>` counts for the top 50 templates
 ## Milestone 2 – anomaly detection
 
 ```bash
-python run_pipeline.py          # parser -> metrics -> anomaly -> validate
+python run_pipeline.py          # parser -> metrics -> anomaly -> validate -> log_report
 python -m agents.insights       # LLM summary (needs GROQ_API_KEY or GEMINI_API_KEY in .env)
-streamlit run app.py            # Anomalies + Insights tabs
+streamlit run app.py            # Log Analysis Agent, Anomalies, Custom Analysis, Insights tabs
 ```
 - Time-window detector: per-service z-score vs a rolling 60-minute baseline (>3σ in 2 of 3 minutes, or >6σ once)
 - Entity detector: Isolation Forest on entity lifecycles (event mix, errors, warnings, durations, rare events),
