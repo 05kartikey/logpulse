@@ -12,4 +12,6 @@ data/uploads/
 .venv/
 venv/
 *.log
-!tests/**
+
+# Python cache anywhere
+**/__pycache__/
