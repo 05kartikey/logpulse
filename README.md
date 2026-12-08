@@ -36,7 +36,8 @@ Quick test on the small sample instead: `python -m agents.parser data/raw/loghub
 ## Run
 
 ```bash
-python run_pipeline.py                 # parser -> metrics -> anomaly -> validate -> log_report (LangGraph)
+python run_pipeline.py                 # all 9 Day 1 agents (LangGraph supervisor, fail-safe)
+python check_day1.py                   # runs the pipeline + 16 PASS/FAIL checks (Day 2 readiness)
 python run_pipeline.py <file|folder>   # same agents on any other log
 streamlit run app.py                   # dashboard: pick any dataset in the sidebar
 ```
@@ -51,11 +52,21 @@ Each agent also runs alone, e.g. `python -m agents.parser`, `python -m agents.lo
 | Metrics (`agents/metrics.py`) | P3 | `logs.parquet` | `windows.parquet`, `instance_features.parquet`, `summary.json` |
 | Anomaly (`agents/anomaly.py`) | P4 | `windows.parquet`, `instance_features.parquet`, `logs.parquet` | `anomalies.json` |
 | Validate (`agents/validate.py`) | P4 | `anomalies.json`, labels | `validation.json` |
+| Pattern (`agents/patterns.py`) | P3 | `logs.parquet` | `patterns.json` (frequent, rare, new, bursting, new problem types) |
+| Trend (`agents/trends.py`) | P3 | `windows.parquet` | `trends.json` (steady rises, R² ≥ 0.7 – early warning) |
+| Incident (`agents/incidents.py`) | P4 | `anomalies.json`, `logs`, `trends.json`, `patterns.json` | `findings.json` (severity 0-100 + breakdown, status, confidence, benign noise, recommended action) |
+| Evidence Verification (`agents/verify.py`) | P5 | `findings.json`, LLM text | `verification.json` (every number / timestamp / quote / claim must come from the facts) |
 | Log report (`agents/log_report.py`) | P5 | `logs`, `windows`, `summary.json`, `anomalies.json` | `log_analysis_report.json`, `.md` (health, service status, early warnings) |
 | Custom analysis (`agents/custom.py`) | P3 | `logs.parquet`, metric definitions in `data/custom_metrics.json` | `custom_anomalies.json` (also the Custom Analysis tab) |
 | Insights (`agents/insights.py`) | P5 | `anomalies.json`, `summary.json`, `validation.json` | `insights.md` (Groq → Gemini → offline) |
 
-Every agent exposes `run(state: dict) -> dict`. Add a new agent's name to `NODES` in `run_pipeline.py`.
+Every agent exposes `run(state: dict) -> dict`. The order of the agents is defined once, in `AGENTS` in
+`agents/supervisor.py` (used by `run_pipeline.py` and the dashboard). Only the Parser and Metrics agents may stop a
+run; if any other agent fails, it is recorded in `data/processed/trace.json` (shown in the Agents tab) and the
+pipeline continues. Day 2 agents (correlation, prediction, advisor) are added to `AGENTS`.
+
+The Pattern, Trend, Incident and Evidence Verification agents are adapted from the team's second prototype
+(RaviRajChoubey/LogPulse2) and rebuilt for this pipeline and for OpenStack.
 
 ### logs.parquet columns
 timestamp, source (normal/abnormal), service (nova-api / nova-compute / nova-scheduler), component, level, pid,
@@ -87,7 +98,7 @@ duration_s, and `cnt_<template_id>` counts for the top 50 templates
 ```bash
 python run_pipeline.py          # parser -> metrics -> anomaly -> validate -> log_report
 python -m agents.insights       # LLM summary (needs GROQ_API_KEY or GEMINI_API_KEY in .env)
-streamlit run app.py            # Log Analysis Agent, Anomalies, Custom Analysis, Insights tabs
+streamlit run app.py            # Agents, Log Analysis Agent, Anomalies, Incidents, Custom Analysis, Insights tabs
 ```
 - Time-window detector: per-service z-score vs a rolling 60-minute baseline (>3σ in 2 of 3 minutes, or >6σ once)
 - Entity detector: Isolation Forest on entity lifecycles (event mix, errors, warnings, durations, rare events),

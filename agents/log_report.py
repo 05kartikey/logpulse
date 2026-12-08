@@ -5,7 +5,8 @@ Turns the outputs of the Parser, Metrics and Anomaly agents into one readable re
   - per-service health: volume, warning+error share, anomalies, peak severity, trend
   - key findings in plain English
   - early warning signals with evidence (rare events, rising trends, first warnings)
-Severity of an anomaly: High (score >= 0.8), Medium (>= 0.5), Low (< 0.5).
+Severity of an anomaly: taken from the Incident Agent (findings.json, 0-100 with breakdown) when it exists,
+otherwise from the anomaly score: High (>= 0.8), Medium (>= 0.5), Low (< 0.5).
 
 Reads   data/processed/logs.parquet, windows.parquet, summary.json, anomalies.json
 Writes  data/processed/log_analysis_report.json and log_analysis_report.md
@@ -65,7 +66,8 @@ def _status(peak: str, trend: str, share: float) -> str:
 
 
 def build_report(logs: pd.DataFrame, windows: pd.DataFrame, summary: dict | None,
-                 anomalies: dict | list | None) -> dict:
+                 anomalies: dict | list | None, findings: dict | None = None,
+                 patterns: dict | None = None, trends: dict | None = None) -> dict:
     summary = summary or {}
     if isinstance(anomalies, dict):
         eps = anomalies.get("episodes", []) or []
@@ -75,6 +77,10 @@ def build_report(logs: pd.DataFrame, windows: pd.DataFrame, summary: dict | None
     A = pd.DataFrame(eps)
     if len(A):
         A["severity"] = A["score"].map(severity)
+        # use the Incident Agent's explainable severity (0-100 with breakdown) when it is available
+        by_ep = {f.get("episode_id"): f.get("severity") for f in (findings or {}).get("findings", [])}
+        if by_ep and "episode_id" in A:
+            A["severity"] = A["episode_id"].map(by_ep).fillna(A["severity"])
     lv = logs["level"].astype(str).str.upper()
     errors_all = int(lv.isin(["ERROR", "CRITICAL", "FATAL"]).sum())
     warns_all = int(lv.isin(["WARNING", "WARN"]).sum())
@@ -161,10 +167,21 @@ def build_report(logs: pd.DataFrame, windows: pd.DataFrame, summary: dict | None
                             "signal": str(r.get("reason", ""))[:220],
                             "lead_time_s": None if pd.isna(r.get("lead_time_s", np.nan)) else r.get("lead_time_s"),
                             "evidence": ev[0] if len(ev) else ""})
-    for ev in (summary.get("rare_events") or [])[:5]:
-        signals.append({"severity": "Medium", "when": str(ev.get("first_seen", "")), "where": "rare event",
-                        "signal": f"First appearance of a rare event type: '{ev['template'][:120]}'",
-                        "lead_time_s": None, "evidence": ""})
+    new_problems = (patterns or {}).get("new_problem_types")
+    if new_problems is not None:  # Pattern Agent: new / rare warning-error event types (one per event)
+        for p in new_problems[:5]:
+            more = f" (+{p['related_types']} related lines)" if p.get("related_types") else ""
+            signals.append({"severity": "Medium", "when": str(p.get("first_seen", ""))[:19], "where": p.get("services", ""),
+                            "signal": f"New problem type: '{str(p['template'])[:120]}'{more}",
+                            "lead_time_s": None, "evidence": str(p.get("example", ""))[:220]})
+    else:
+        for ev in (summary.get("rare_events") or [])[:5]:
+            signals.append({"severity": "Medium", "when": str(ev.get("first_seen", "")), "where": "rare event",
+                            "signal": f"First appearance of a rare event type: '{ev['template'][:120]}'",
+                            "lead_time_s": None, "evidence": ""})
+    for t in ((trends or {}).get("trends") or [])[:5]:  # Trend Agent: steady rises
+        signals.append({"severity": "Medium", "when": str(t["start"])[:19], "where": t["service"],
+                        "signal": "Rising trend: " + t["reason"], "lead_time_s": None, "evidence": ""})
     for r in services:
         if r["trend"] == "rising":
             signals.append({"severity": "Medium", "when": "end of period", "where": r["service"],
@@ -204,11 +221,15 @@ def run(state: dict | None = None) -> dict:
     summary = json.loads(Path(PATHS["summary"]).read_text()) if Path(PATHS["summary"]).exists() else {}
     ap = PROCESSED / "anomalies.json"
     anomalies = json.loads(ap.read_text()) if ap.exists() else None
-    rep = build_report(logs, windows, summary, anomalies)
+    def _opt(name):
+        p = PROCESSED / name
+        return json.loads(p.read_text()) if p.exists() else None
+    rep = build_report(logs, windows, summary, anomalies, _opt("findings.json"), _opt("patterns.json"), _opt("trends.json"))
     OUT_JSON.write_text(json.dumps(rep, indent=2, default=str))
     OUT_MD.write_text(to_markdown(rep))
     print(rep["headline"])
     state["log_report_path"] = str(OUT_JSON)
+    state["log_report_headline"] = rep["headline"]
     return state
 
 

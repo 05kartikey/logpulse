@@ -1,7 +1,7 @@
 """Dataset discovery + run/caching helpers used by the dashboard (and usable from scripts).
 
 - list_datasets(): every dataset the app can analyse (OpenStack folder, Loghub 2k samples, uploads)
-- analyse(ds):     runs parser -> metrics on it, caches the outputs per dataset
+- analyse(ds):     runs every agent on it (fail-safe), caches the outputs per dataset
 - activate(ds):    copies a cached run into data/processed/ so every agent reads that dataset
 """
 from __future__ import annotations
@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from agents.io_utils import PATHS, PROCESSED, ROOT
+from agents.supervisor import OUTPUT_FILES
 
 RAW = ROOT / "data" / "raw"
 UPLOADS = ROOT / "data" / "uploads"
@@ -73,7 +74,7 @@ def activate(ds: dict) -> dict:
         if f.name != "run.json":
             shutil.copy2(f, PROCESSED / f.name)
     # remove outputs of later agents that belong to another dataset
-    for stale in ["anomalies.json", "validation.json", "insights.md", "log_analysis_report.json", "log_analysis_report.md"]:
+    for stale in OUTPUT_FILES:
         p = PROCESSED / stale
         if p.exists() and not (src / stale).exists():
             p.unlink()
@@ -81,18 +82,14 @@ def activate(ds: dict) -> dict:
     return meta
 
 
-def analyse(ds: dict, extra_nodes: list[str] | None = ("anomaly", "validate", "log_report")) -> dict:
-    """Run parser -> metrics (-> any extra agents) on one dataset and cache the result."""
-    from agents import metrics, parser
+def analyse(ds: dict, names: list[str] | None = None) -> dict:
+    """Run every agent (fail-safe, see agents/supervisor.py) on one dataset and cache the result."""
+    from agents.supervisor import run_all
 
-    for stale in ["anomalies.json", "validation.json", "insights.md", "log_analysis_report.json", "log_analysis_report.md"]:
+    for stale in OUTPUT_FILES:
         (PROCESSED / stale).unlink(missing_ok=True)
     t0 = time.time()
-    state = parser.run({"input": ds["path"]})
-    state = metrics.run(state)
-    for name in extra_nodes or []:
-        mod = __import__(f"agents.{name}", fromlist=["run"])
-        state = mod.run(state)
+    state = run_all({"input": ds["path"]}, names)
     dst = CACHE / ds["id"]
     if dst.exists():
         shutil.rmtree(dst)
@@ -101,12 +98,13 @@ def analyse(ds: dict, extra_nodes: list[str] | None = ("anomaly", "validate", "l
         p = _existing(PATHS[key])
         if p:
             shutil.copy2(p, dst / p.name)
-    for extra in ["anomalies.json", "validation.json", "insights.md", "log_analysis_report.json", "log_analysis_report.md"]:
+    for extra in OUTPUT_FILES:
         p = PROCESSED / extra
         if p.exists():
             shutil.copy2(p, dst / extra)
     meta = {"name": ds["name"], "path": ds["path"], "seconds": round(time.time() - t0, 1),
-            "parser_stats": state.get("parser_stats", {}), "anomaly_summary": state.get("anomaly_summary", {})}
+            "parser_stats": state.get("parser_stats", {}), "anomaly_summary": state.get("anomaly_summary", {}),
+            "agents": {t["agent"]: t["status"] for t in state.get("trace", [])}}
     (dst / "run.json").write_text(json.dumps(meta, indent=2, default=str))
     CURRENT.write_text(json.dumps({"id": ds["id"], "name": ds["name"]}))
     return meta

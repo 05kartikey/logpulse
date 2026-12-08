@@ -89,9 +89,21 @@ summary = get_json(PATHS["summary"]) or {}
 processed = Path(PATHS["logs"]).parent
 anomalies = get_json(processed / "anomalies.json")
 validation = get_json(processed / "validation.json")
+patterns = get_json(processed / "patterns.json") or {}
+trends = get_json(processed / "trends.json") or {}
+findings = get_json(processed / "findings.json") or {}
+trace = get_json(processed / "trace.json") or []
+verification = get_json(processed / "verification.json") or {}
 
 st.title("LogPulse – Predictive Incident Intelligence")
 st.caption(f"Showing: **{active['name']}** · works on any text/JSON log")
+_failed = [t["agent"] for t in trace if isinstance(t, dict) and t.get("status") == "failed"]
+if _failed:
+    st.warning(f"Some agents failed and were skipped: {', '.join(_failed)}. The other results are complete – "
+               "see the Agents tab for details.")
+elif not trace:
+    st.info("Results for this dataset come from an older run – click Re-analyse in the sidebar to run all agents "
+            "(adds the Agents, Incidents and pattern / trend results).")
 
 # ------------------------------------------------------------------ filters
 st.sidebar.header("Filters")
@@ -105,8 +117,45 @@ if L.empty:
     st.warning("No rows match the filters.")
     st.stop()
 
-tab_data, tab_over, tab_events, tab_agent, tab_anom, tab_custom, tab_ins = st.tabs(
-    ["Dataset", "Overview", "Events", "Log Analysis Agent", "Anomalies", "Custom Analysis", "Insights"])
+tab_data, tab_agents, tab_over, tab_events, tab_agent, tab_anom, tab_inc, tab_custom, tab_ins = st.tabs(
+    ["Dataset", "Agents", "Overview", "Events", "Log Analysis Agent", "Anomalies", "Incidents", "Custom Analysis",
+     "Insights"])
+
+
+def section_failed(name: str, e: Exception) -> None:
+    """A broken section shows an error box instead of stopping the whole dashboard."""
+    st.error(f"The {name} section could not be shown: {type(e).__name__}: {e}")
+    with st.expander("Details"):
+        st.exception(e)
+
+
+# ------------------------------------------------------------------ Agents: what each agent did (trace)
+with tab_agents:
+    try:
+        from agents.supervisor import AGENTS
+
+        st.subheader("Multi-agent pipeline")
+        st.caption("A LangGraph supervisor runs these agents in order over one shared state. Only the Parser and "
+                   "Metrics agents may stop a run; if another agent fails, it is skipped and the rest continue.")
+        roles = {n: r for n, r, _ in AGENTS}
+        if trace:
+            T = pd.DataFrame(trace)
+            T["status"] = T["status"].map({"ok": "✅ ok", "skipped": "⏭ skipped", "failed": "❌ failed"}).fillna(T["status"])
+            T["what it did"] = T.get("note", pd.Series([""] * len(T))).fillna("")
+            if "error" in T:
+                T["what it did"] = T["what it did"].where(T["error"].isna(), T["error"])
+            T["role"] = T["agent"].map(roles).fillna(T.get("role", ""))
+            c = st.columns(3)
+            c[0].metric("Agents run", len(T))
+            c[1].metric("Succeeded", int((pd.DataFrame(trace)["status"] == "ok").sum()))
+            c[2].metric("Total time (s)", round(float(pd.DataFrame(trace)["seconds"].sum()), 1))
+            st.dataframe(T[["agent", "status", "seconds", "what it did", "role"]], width="stretch", hide_index=True)
+        else:
+            st.info("No agent trace for this dataset yet – click Re-analyse in the sidebar to run all agents.")
+            st.dataframe(pd.DataFrame([{"agent": n, "role": r} for n, r, _ in AGENTS]), width="stretch", hide_index=True)
+        st.markdown("**Flow:** " + " → ".join(n for n, _, _ in AGENTS) + " → dashboard")
+    except Exception as e:
+        section_failed("Agents", e)
 
 # ------------------------------------------------------------------ Dataset: what the parser detected
 with tab_data:
@@ -212,6 +261,42 @@ with tab_events:
         st.subheader("Rare events (seen 3 times or fewer)")
         st.dataframe(pd.DataFrame(summary["rare_events"]), width="stretch", hide_index=True)
 
+    try:
+        if patterns:
+            st.subheader("Pattern Agent – event types that signal trouble")
+            c = st.columns(4)
+            c[0].metric("Event types", patterns.get("templates", 0))
+            c[1].metric("New problem types", len(patterns.get("new_problem_types", [])))
+            c[2].metric("Bursts", len(patterns.get("bursts", [])))
+            c[3].metric("Only outside normal runs", len(patterns.get("unseen_in_normal", [])))
+            if patterns.get("new_problem_types"):
+                st.caption("Warning/error event types that are new, rare or never seen in normal runs – one row per "
+                           "event (lines of the same stack trace are grouped).")
+                st.dataframe(pd.DataFrame(patterns["new_problem_types"])[
+                    [c for c in ["first_seen", "services", "template", "count", "related_types", "example"]
+                     if c in pd.DataFrame(patterns["new_problem_types"])]], width="stretch", hide_index=True)
+            t1, t2, t3 = st.tabs(["Bursts", "Rare", "New"])
+            with t1:
+                if patterns.get("bursts"):
+                    st.dataframe(pd.DataFrame(patterns["bursts"]), width="stretch", hide_index=True)
+                else:
+                    st.caption("No hour where an event type ran at 5x its usual rate.")
+            with t2:
+                st.dataframe(pd.DataFrame(patterns.get("rare", [])), width="stretch", hide_index=True)
+            with t3:
+                st.dataframe(pd.DataFrame(patterns.get("new", [])), width="stretch", hide_index=True)
+        if trends:
+            st.subheader("Trend Agent – steady rises (early warning)")
+            if trends.get("trends"):
+                st.dataframe(pd.DataFrame(trends["trends"])[["service", "source", "label", "start", "end", "from_value",
+                                                             "to_value", "baseline", "r2", "reason"]],
+                             width="stretch", hide_index=True)
+            else:
+                st.caption("No metric rose steadily (straight-line fit R² ≥ 0.7 and ≥ 1.25x its normal level). "
+                           "Failures in this data appear suddenly, not as slow build-ups.")
+    except Exception as e:
+        section_failed("Pattern / Trend", e)
+
 # ------------------------------------------------------------------ Anomalies (Milestone 2)
 # ------------------------------------------------------------------ Log Analysis Agent report
 with tab_agent:
@@ -223,7 +308,7 @@ with tab_agent:
     if not anomalies:
         st.info("No anomaly results for this dataset yet – click Re-analyse in the sidebar.")
     else:
-        rep = log_report.build_report(L, W, summary, anomalies)
+        rep = log_report.build_report(L, W, summary, anomalies, findings or None, patterns or None, trends or None)
         colour = {"Healthy": "green", "Watch": "orange", "Degraded": "orange", "Critical": "red"}[rep["health"]]
         st.markdown(f"### System health: :{colour}[{rep['health']}]")
         st.write(rep["headline"])
@@ -353,6 +438,52 @@ with tab_anom:
                         st.caption(f"First warning sign: {row['first_warning']}")
                     for line in row.get("evidence", []) or []:
                         st.code(line, language=None)
+
+# ------------------------------------------------------------------ Incidents: findings with severity, status, action
+with tab_inc:
+    try:
+        st.subheader("Incident Agent – findings, severity and recommended actions")
+        st.caption("Every anomaly becomes a finding built only from facts the detectors produced: an explainable "
+                   "severity score (0-100), a status, a confidence and a recommended action. Every explanation is "
+                   "checked by the Evidence Verification Agent.")
+        F = findings.get("findings", []) if findings else []
+        if not F:
+            st.info("No findings for this dataset yet – click Re-analyse in the sidebar.")
+        else:
+            sm = findings.get("summary", {})
+            c = st.columns(5)
+            c[0].metric("Findings", sm.get("findings", len(F)))
+            c[1].metric("Confirmed incidents", sm.get("confirmed", 0))
+            c[2].metric("High severity", sm.get("high", 0))
+            c[3].metric("Benign noise", sm.get("benign", 0))
+            vs = verification or {}
+            c[4].metric("Passed evidence check", f"{vs.get('passed', 0)}/{vs.get('checked', 0)}" if vs else "–")
+            FD = pd.DataFrame(F)
+            show_benign = st.checkbox("Show benign noise", value=False)
+            statuses = sorted(FD["status"].unique())
+            pick_status = st.multiselect("Status", statuses, default=statuses)
+            FD = FD[FD["status"].isin(pick_status) & (show_benign | ~FD["is_benign_noise"])]
+            st.dataframe(FD[["finding_id", "severity", "severity_score", "status", "confidence", "category", "service",
+                             "entity_id", "window_start"]], width="stretch", hide_index=True)
+            icon = {"High": "🔴", "Medium": "🟠", "Low": "🟡"}
+            for f in FD.to_dict("records")[:30]:
+                head = (f"{icon.get(f['severity'], '⚪')} {f['finding_id']} · {f['title']} · {f['severity']} "
+                        f"{f['severity_score']}/100 · {f['status']}" + (" · benign noise" if f["is_benign_noise"] else ""))
+                with st.expander(head):
+                    st.write(f["explanation"])
+                    st.markdown(f"**Recommended action:** {f['recommended_action']}")
+                    if f.get("checks"):
+                        st.markdown("**Check:** " + " · ".join(f["checks"]))
+                    left, right = st.columns(2)
+                    left.caption("Severity breakdown (points)")
+                    left.bar_chart(pd.Series(f["score_breakdown"], name="points"))
+                    right.caption(f"Confidence {f['confidence']} · detectors: {', '.join(f['detectors'])}")
+                    if f.get("early_warning"):
+                        right.caption(f"Earliest warning: {f['early_warning']['what']} at {f['early_warning']['time'][:19]}")
+                    for line in f.get("evidence") or []:
+                        st.code(line, language=None)
+    except Exception as e:
+        section_failed("Incidents", e)
 
 # ------------------------------------------------------------------ Custom Analysis: user-defined metrics
 with tab_custom:
@@ -513,5 +644,12 @@ with tab_ins:
         if out.get("insights_errors") and out.get("insights_engine") == "offline":
             st.caption("LLM not reachable: " + " | ".join(out["insights_errors"]))
         st.markdown(out.get("insights_text", ""))
+        iv = out.get("insights_verification") or {}
+        if iv.get("sentences_removed"):
+            with st.expander(f"Evidence check removed {iv['sentences_removed']} sentence(s) with facts not in the results"):
+                for r in iv["removed"]:
+                    st.markdown(f"- ~~{r['sentence']}~~ – {'; '.join(r['problems'])}")
+        elif out.get("insights_engine") != "offline":
+            st.caption("Evidence check: every sentence matches the analysis results.")
     elif saved.exists():
         st.markdown(saved.read_text())
