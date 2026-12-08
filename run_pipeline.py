@@ -10,7 +10,7 @@ Run:  python run_pipeline.py                      (default: data/raw/openstack/)
 import json
 import sys
 
-from agents.io_utils import PROCESSED
+from agents.io_utils import PROCESSED, clear_cache
 from agents.supervisor import AGENTS, OUTPUT_FILES, run_agent, write_trace
 
 NODES = [n for n, _, _ in AGENTS]
@@ -40,6 +40,7 @@ def build_graph(trace: list):
 
 
 def main():
+    clear_cache()
     for stale in OUTPUT_FILES:
         (PROCESSED / stale).unlink(missing_ok=True)
     start = {"input": sys.argv[1]} if len(sys.argv) > 1 else {}

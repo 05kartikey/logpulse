@@ -86,6 +86,7 @@ def build_report(logs: pd.DataFrame, windows: pd.DataFrame, summary: dict | None
     warns_all = int(lv.isin(["WARNING", "WARN"]).sum())
 
     # ---- per-service health
+    win_by_svc = {k: g for k, g in windows.groupby(windows["service"].astype(str), sort=False)} if len(windows) else {}
     rows = []
     for svc, g in logs.groupby(logs["service"].astype(str)):
         glv = g["level"].astype(str).str.upper()
@@ -97,7 +98,7 @@ def build_report(logs: pd.DataFrame, windows: pd.DataFrame, summary: dict | None
         else:
             hit = A
         peak = max(hit["severity"], key=lambda s: SEV_ORDER.get(s, 0)) if len(hit) else "-"
-        ws = windows[windows["service"].astype(str) == svc] if len(windows) else windows
+        ws = win_by_svc.get(svc, windows.iloc[0:0]) if len(windows) else windows
         trend, r0, r1 = _trend(ws) if len(ws) else ("not enough data", np.nan, np.nan)
         rows.append({"service": svc, "lines": int(len(g)), "errors": e, "warnings": wn,
                      "warn_error_share": round(share, 4), "anomalies": int(len(hit)),
@@ -217,7 +218,8 @@ def run(state: dict | None = None) -> dict:
     state = dict(state or {})
     logs = load_df(PATHS["logs"])
     windows = load_df(PATHS["windows"])
-    windows["window_start"] = pd.to_datetime(windows["window_start"])
+    if not pd.api.types.is_datetime64_any_dtype(windows["window_start"]):
+        windows["window_start"] = pd.to_datetime(windows["window_start"])
     summary = json.loads(Path(PATHS["summary"]).read_text(encoding="utf-8")) if Path(PATHS["summary"]).exists() else {}
     ap = PROCESSED / "anomalies.json"
     anomalies = json.loads(ap.read_text(encoding="utf-8")) if ap.exists() else None

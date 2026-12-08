@@ -18,7 +18,8 @@ import json
 import re
 import sys
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
@@ -49,7 +50,7 @@ def parse_ts(text: str, fmt: str):
         if fmt == "iso":
             return datetime.fromisoformat(text.replace(",", ".").replace("T", " "))
         if fmt == "epoch":
-            return datetime.utcfromtimestamp(int(text))
+            return datetime.fromtimestamp(int(text), tz=timezone.utc).replace(tzinfo=None)
         text = re.sub(r"\s+", " ", text)
         if "%Y" not in fmt and "%y" not in fmt:  # formats without a year: use a fixed placeholder year
             return datetime.strptime("2000 " + text, "%Y " + fmt)
@@ -123,6 +124,7 @@ MASKS = [
 ]
 
 
+@lru_cache(maxsize=16384)
 def mask(text: str) -> str:
     for rx, token in MASKS:
         text = rx.sub(token, text)
@@ -234,6 +236,7 @@ def parse_file(path: Path, miner: TemplateMiner):
     src = "abnormal" if "abnormal" in path.name.lower() else ("normal" if "normal" in path.name.lower() else path.stem)
     has_line_labels = sum(bool(LINE_LABEL_RX.match(l)) for l in lines[:200]) > 100
     rows, last_ts, no_ts = [], None, 0
+    ts_cache: dict[str, datetime | None] = {}
     for line in lines:
         if not line.strip():
             continue
@@ -245,21 +248,28 @@ def parse_file(path: Path, miner: TemplateMiner):
                 label = 0 if m.group(1) == "-" else 1
                 body = line[len(m.group(1)):].lstrip()
         svc = None
-        m = OPENSTACK_FILE_RX.match(body)
-        if m:
-            svc = m.group("svc")
+        if ".log" in body:
+            m = OPENSTACK_FILE_RX.match(body)
+            if m:
+                svc = m.group("svc")
         # timestamp
         ts, rest = None, body
         if fmt:
             tm = fmt[1].search(body)
             if tm:
-                ts = parse_ts(tm.group(1), fmt[2])
+                raw_ts = tm.group(1)
+                ts = ts_cache.get(raw_ts)
+                if ts is None and raw_ts not in ts_cache:
+                    ts = parse_ts(raw_ts, fmt[2])
+                    if len(ts_cache) > 8192:
+                        ts_cache.clear()
+                    ts_cache[raw_ts] = ts
                 rest = body[tm.end():]
         continuation = ts is None and fmt is not None
         if ts is None:
             no_ts += 1
             # unknown format: use line order as time (1 line = 1 second); else inherit previous time
-            ts = last_ts if fmt else synthetic_start + pd.Timedelta(seconds=len(rows))
+            ts = last_ts if fmt else synthetic_start + timedelta(seconds=len(rows))
         last_ts = ts or last_ts
         # level
         am = ANDROID_LEVEL_RX.match(body) if fmt and fmt[0] == "android" else None
@@ -276,16 +286,17 @@ def parse_file(path: Path, miner: TemplateMiner):
             level = "ERROR" if ERROR_WORDS.search(rest) else ("WARNING" if WARN_WORDS.search(rest) else "INFO")
         component, message = split_header(rest, lspan)
         message = message or rest.strip()
-        message = CTX_RX.sub("", message) or message  # drop leading request-context blocks like "[req-... - - -]"
+        if message.startswith("["):
+            message = CTX_RX.sub("", message) or message  # drop leading request-context blocks like "[req-... - - -]"
         if continuation and rows:  # stack-trace style line: belongs to the previous line's service
             svc, component = rows[-1]["service"], rows[-1]["component"]
-        # ids and numbers
-        entity = next((m.group(1) for rx in ENTITY_RX if (m := rx.search(body))), None)
-        req = REQ_RX.search(body)
-        http = HTTP_RX.search(body)
-        resp = RESP_RX.search(body)
-        took = TOOK_RX.search(body)
-        res = RES_RX.search(body)
+        # ids and numbers (substring pre-checks avoid regex work on non-matching lines)
+        entity = next((m.group(1) for rx in ENTITY_RX if (m := rx.search(body))), None) if ("-" in body or "_" in body) else None
+        req = REQ_RX.search(body) if "req-" in body else None
+        http = HTTP_RX.search(body) if "HTTP/" in body else None
+        resp = RESP_RX.search(body) if "time:" in body else None
+        took = TOOK_RX.search(body) if "ook " in body else None
+        res = RES_RX.search(body) if "used_ram=" in body else None
         op_secs = None
         if took:
             op_secs = float(took.group(1)) / (1000 if took.group(2).startswith("m") else 1)
@@ -328,10 +339,9 @@ def parse_json_file(path: Path, lines: list[str], miner: TemplateMiner):
         if ts_text:
             ts = pd.to_datetime(ts_text, errors="coerce", utc=True)
             ts = None if pd.isna(ts) else ts.tz_convert(None).to_pydatetime()
-        continuation = ts is None and fmt is not None
         if ts is None:
             no_ts += 1
-            ts = last_ts or datetime(2000, 1, 1) + pd.Timedelta(seconds=len(rows))
+            ts = last_ts or datetime(2000, 1, 1) + timedelta(seconds=len(rows))
         last_ts = ts
         if lvl:
             level, inferred = norm_level(lvl), False

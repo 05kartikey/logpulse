@@ -60,21 +60,42 @@ if st.sidebar.button("Refresh results", width="stretch", help="Reload files from
 @st.cache_data
 def get_logs():
     df = load_df(PATHS["logs"])
-    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    if not pd.api.types.is_datetime64_any_dtype(df["timestamp"]):
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+    df["source"] = df["source"].astype(str)
+    df["service"] = df["service"].astype(str)
     return df
 
 
 @st.cache_data
 def get_windows():
     w = load_df(PATHS["windows"])
-    w["window_start"] = pd.to_datetime(w["window_start"])
+    if not pd.api.types.is_datetime64_any_dtype(w["window_start"]):
+        w["window_start"] = pd.to_datetime(w["window_start"])
+    w["source"] = w["source"].astype(str)
+    w["service"] = w["service"].astype(str)
     return w
 
 
-@st.cache_data
+@st.cache_data(ttl=5)
 def get_json(path):
     p = Path(path)
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+@st.cache_data
+def _cached_event_tables(_ds_id: str, src_key: tuple[str, ...], svc_key: tuple[str, ...]):
+    sub = get_logs()
+    if len(src_key) < sub["source"].nunique() or len(svc_key) < sub["service"].nunique():
+        sub = sub[sub["source"].isin(src_key) & sub["service"].isin(svc_key)]
+    top = sub.groupby(["template_id", "template"]).size().reset_index(name="count").sort_values("count", ascending=False)
+    ew = sub[sub["level"].isin(["ERROR", "CRITICAL", "FATAL", "WARNING"])]
+    ew_top = (ew.groupby(["level", "template"]).size().reset_index(name="count")
+              .sort_values("count", ascending=False).head(15)) if len(ew) else pd.DataFrame()
+    tcount = top.head(300)
+    tmpl_label = {r.template_id: f"{r.template_id} · {str(r.template)[:80]} ({r.count:,})" for r in tcount.itertuples()}
+    lvl_opts = sorted(set(sub["level"].astype(str).str.upper().unique()) | {"ERROR", "WARNING"})
+    return top.head(15), ew_top, tmpl_label, lvl_opts
 
 
 try:
@@ -113,14 +134,17 @@ elif not trace:
 
 # ------------------------------------------------------------------ filters
 st.sidebar.header("Filters")
-sources = sorted(logs["source"].astype(str).unique())
+sources = sorted(logs["source"].unique())
 pick_src = st.sidebar.multiselect("Log source", sources, default=sources)
-services = sorted(logs["service"].astype(str).unique())
+services = sorted(logs["service"].unique())
 pick_svc = st.sidebar.multiselect("Service", services, default=services)
-L = logs[logs["source"].astype(str).isin(pick_src) & logs["service"].astype(str).isin(pick_svc)]
-W = windows[windows["source"].astype(str).isin(pick_src) & windows["service"].astype(str).isin(pick_svc)]
 svc_filtered = set(pick_svc) != set(services)
 src_filtered = set(pick_src) != set(sources)
+if svc_filtered or src_filtered:
+    L = logs[logs["source"].isin(pick_src) & logs["service"].isin(pick_svc)]
+    W = windows[windows["source"].isin(pick_src) & windows["service"].isin(pick_svc)]
+else:
+    L, W = logs, windows
 if L.empty:
     st.warning("No rows match the filters.")
     st.stop()
@@ -231,10 +255,10 @@ with tab_over:
     Wt = W[W["service"].isin(top_svc)]
     left, right = st.columns(2)
     left.subheader("Log volume per minute")
-    left.line_chart(Wt.pivot_table(index="window_start", columns="service", values="log_count", aggfunc="sum").fillna(0))
+    left.line_chart(Wt.groupby(["window_start", "service"])["log_count"].sum().unstack(fill_value=0))
     right.subheader("Warnings + errors per minute")
     W2 = Wt.assign(err_warn=Wt["error_count"] + Wt["warn_count"])
-    right.line_chart(W2.pivot_table(index="window_start", columns="service", values="err_warn", aggfunc="sum").fillna(0))
+    right.line_chart(W2.groupby(["window_start", "service"])["err_warn"].sum().unstack(fill_value=0))
 
     api = W[W["resp_p95"].notna()]
     res = L[L["used_ram_mb"].notna()].set_index("timestamp")[["used_ram_mb", "used_vcpus", "used_disk_gb"]]
@@ -257,21 +281,20 @@ with tab_over:
 
 # ------------------------------------------------------------------ Events
 with tab_events:
+    top_ev15, ew_top15, _tmpl_lbl_cache, _lvl_opts_cache = _cached_event_tables(
+        active.get("id", ""), tuple(pick_src), tuple(pick_svc)
+    )
     left, right = st.columns(2)
     left.subheader("Top events")
-    top = L.groupby(["template_id", "template"]).size().reset_index(name="count").sort_values("count", ascending=False)
-    left.dataframe(top.head(15), width="stretch", hide_index=True)
+    left.dataframe(top_ev15, width="stretch", hide_index=True)
     right.subheader("Warnings & errors by event")
-    ew = L[L["level"].isin(["ERROR", "CRITICAL", "FATAL", "WARNING"])]
-    if len(ew):
-        right.dataframe(ew.groupby(["level", "template"]).size().reset_index(name="count")
-                        .sort_values("count", ascending=False).head(15), width="stretch", hide_index=True)
+    if len(ew_top15):
+        right.dataframe(ew_top15, width="stretch", hide_index=True)
     else:
         right.info("No warnings or errors in the selection.")
     left, right = st.columns(2)
     left.subheader("Levels by service")
-    left.bar_chart(L[L["service"].isin(top_svc)].pivot_table(index="service", columns="level", values="message",
-                                                            aggfunc="size").fillna(0))
+    left.bar_chart(L[L["service"].isin(top_svc)].groupby(["service", "level"]).size().unstack(fill_value=0))
     if L["http_status"].notna().any():
         right.subheader("HTTP status codes")
         right.bar_chart(L["http_status"].dropna().astype(int).astype(str).value_counts())
@@ -329,7 +352,9 @@ with tab_agent:
     if not anomalies:
         st.info("No anomaly results for this dataset yet – click Re-analyse in the sidebar.")
     else:
-        rep = log_report.build_report(L, W, summary, anomalies, findings or None, patterns or None, trends or None)
+        rep = None if (svc_filtered or src_filtered) else get_json(processed / "log_analysis_report.json")
+        if rep is None:
+            rep = log_report.build_report(L, W, summary, anomalies, findings or None, patterns or None, trends or None)
         colour = {"Healthy": "green", "Watch": "orange", "Degraded": "orange", "Critical": "red"}[rep["health"]]
         st.markdown(f"### System health: :{colour}[{rep['health']}]")
         st.write(rep["headline"])
@@ -832,10 +857,9 @@ with tab_custom:
         base = dict(custom.DEFAULT)
     k = "cm_" + str(abs(hash(start)))  # new widget keys per starting point, so the form refills
 
-    svc_opts = sorted(L["service"].astype(str).unique())
-    lvl_opts = sorted(set(L["level"].astype(str).str.upper().unique()) | {"ERROR", "WARNING"})
-    tcount = L.groupby(["template_id", "template"]).size().sort_values(ascending=False).head(300)
-    tmpl_label = {t: f"{t} · {str(tx)[:80]} ({c:,})" for (t, tx), c in tcount.items()}
+    svc_opts = sorted(L["service"].unique())
+    lvl_opts = _lvl_opts_cache
+    tmpl_label = _tmpl_lbl_cache
     num_opts = [c for c in custom.NUMERIC_COLS if c in L and L[c].notna().any()]
 
     with st.form(k):

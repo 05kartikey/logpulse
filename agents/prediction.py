@@ -67,10 +67,14 @@ def early_features(logs: pd.DataFrame) -> pd.DataFrame:
         event_types=("template_id", "nunique"), source=("source", "first"),
         services=("service", lambda s: ", ".join(sorted(s.astype(str).unique()))),
         first_ts=("timestamp", "min"), predicted_at=("timestamp", "max"))
-    f["last_ts"] = v.groupby("instance_id")["timestamp"].max()
-    f["total_events"] = v.groupby("instance_id").size()
+    vg = v.groupby("instance_id")
+    agg_spec = {"last_ts": ("timestamp", "max"), "total_events": ("timestamp", "size")}
     if "label" in v:
-        f["label"] = v.groupby("instance_id")["label"].max().fillna(0).astype(int)
+        agg_spec["label"] = ("label", "max")
+    v_meta = vg.agg(**agg_spec)
+    if "label" in v_meta:
+        v_meta["label"] = v_meta["label"].fillna(0).astype(int)
+    f = f.join(v_meta)
     return f[f["n_early"] >= MIN_EVENTS].fillna({"max_gap_s": 0.0})
 
 
@@ -91,16 +95,20 @@ def entity_risk(f: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     base = float(np.median(score[train.values]))
     f["risk_pct"] = np.clip((score - base) / max(hi - base, 1e-9) * 70, 0, 100).round(0).astype(int)
     norm = f.loc[train, cols].astype(float).median()
-    reasons = []
-    for _, r in f.iterrows():
+    reasons = ["within normal early range"] * len(f)
+    non_low = np.flatnonzero(f["risk"].to_numpy() != "Low")
+    vals = f[cols].to_numpy(dtype=float)
+    norm_arr = norm.to_numpy(dtype=float)
+    for idx_pos in non_low:
         parts = []
-        for c in cols:
-            n, x = float(norm[c]), float(r[c])
+        row_v = vals[idx_pos]
+        for ci, c in enumerate(cols):
+            n, x = float(norm_arr[ci]), float(row_v[ci])
             ratio = (x + 1) / (n + 1)
             if ratio >= 1.5 or (c in ("errors", "warnings") and x > n):
                 parts.append((ratio, f"{FEATURES[c]}: {x:.3g} (normal ≈ {n:.3g})"))
         parts.sort(reverse=True)
-        reasons.append("; ".join(p for _, p in parts[:3]) or "unusual combination of early events")
+        reasons[idx_pos] = "; ".join(p for _, p in parts[:3]) or "unusual combination of early events"
     f["reason"] = reasons
     info = {"trained_on": "normal runs only" if bool(train.sum() != len(f)) else "all entities (no normal source)",
             "entities_trained": int(train.sum()), "high_threshold": round(float(hi), 4),
@@ -275,7 +283,8 @@ def service_risk(logs: pd.DataFrame, findings: list, trends: list, problems: lis
 def run(state: dict | None = None) -> dict:
     state = dict(state or {})
     logs = load_df(state.get("logs_path", PATHS["logs"]))
-    logs["timestamp"] = pd.to_datetime(logs["timestamp"], format="mixed", errors="coerce")
+    if not pd.api.types.is_datetime64_any_dtype(logs["timestamp"]):
+        logs["timestamp"] = pd.to_datetime(logs["timestamp"], format="mixed", errors="coerce")
     logs = logs.dropna(subset=["timestamp"])
     findings = (_load_json("findings.json") or {}).get("findings", [])
     trends = (_load_json("trends.json") or {}).get("trends", [])
@@ -283,7 +292,8 @@ def run(state: dict | None = None) -> dict:
     forecasts, pre_alerts = [], {}
     try:
         w = load_df(state.get("windows_path", PATHS["windows"]))
-        w["window_start"] = pd.to_datetime(w["window_start"], format="mixed", errors="coerce")
+        if not pd.api.types.is_datetime64_any_dtype(w["window_start"]):
+            w["window_start"] = pd.to_datetime(w["window_start"], format="mixed", errors="coerce")
         w = w.dropna(subset=["window_start"])
         forecasts, pre_alerts = service_forecasts(w), pre_alert_windows(w)
     except FileNotFoundError:

@@ -144,9 +144,11 @@ def _evidence(lines: pd.DataFrame, n: int = 5) -> list[str]:
 def compute(logs: pd.DataFrame, spec: dict | None) -> dict:
     s = {**DEFAULT, **(spec or {})}
     s["sigma"], s["persist"], s["baseline_windows"] = float(s["sigma"]), int(s["persist"]), int(s["baseline_windows"])
-    logs = logs.copy()
-    logs["timestamp"] = pd.to_datetime(logs["timestamp"], errors="coerce")
-    logs = logs.dropna(subset=["timestamp"])
+    if not pd.api.types.is_datetime64_any_dtype(logs["timestamp"]):
+        logs = logs.copy()
+        logs["timestamp"] = pd.to_datetime(logs["timestamp"], errors="coerce")
+    if logs["timestamp"].isna().any():
+        logs = logs.dropna(subset=["timestamp"])
     sub = logs[_mask(logs, s)].copy()
     res = {"spec": s, "description": describe(s), "matched_lines": int(len(sub)),
            "series": pd.DataFrame(), "episodes": [], "note": ""}
@@ -170,21 +172,22 @@ def compute(logs: pd.DataFrame, spec: dict | None) -> dict:
     pool = logs[logs["service"].astype(str).isin(s["services"])] if s["services"] else logs
     groups = sub.groupby(sub["service"].astype(str)) if s["split_by_service"] else [("all services", sub)]
 
+    pool_by_svc = {k: g for k, g in pool.groupby(pool["service"].astype(str), sort=False)} if s["split_by_service"] else None
     parts, episodes = [], []
     for g, d in groups:
-        base = pool[pool["service"].astype(str) == g] if s["split_by_service"] else pool
-        total = base.set_index("timestamp").resample(freq).size()
+        base = pool_by_svc.get(g, pool.iloc[0:0]) if s["split_by_service"] else pool
+        total = base.groupby(base["timestamp"].dt.floor(freq)).size()
         total = total[total > 0]  # only windows where this service logged anything (skip gaps)
         if total.empty:
             continue
-        r = d.set_index("timestamp")
+        rb = d["timestamp"].dt.floor(freq)
         if measure in ("count", "rate"):
-            cnt = r.resample(freq).size().reindex(total.index, fill_value=0).astype(float)
+            cnt = d.groupby(rb).size().reindex(total.index, fill_value=0).astype(float)
             v = cnt if measure == "count" else cnt / total
         elif measure == "p95":
-            v = r["_v"].resample(freq).quantile(0.95).reindex(total.index)
+            v = d.groupby(rb)["_v"].quantile(0.95).reindex(total.index)
         else:
-            v = r["_v"].resample(freq).agg(measure).reindex(total.index)
+            v = d.groupby(rb)["_v"].agg(measure).reindex(total.index)
             if measure == "sum":
                 v = v.fillna(0)
         df = pd.DataFrame({"window_start": v.index, "group": g, "value": v.values.astype(float)})

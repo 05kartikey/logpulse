@@ -79,7 +79,8 @@ def _records(df: pd.DataFrame, cols: list[str], n: int) -> list[dict]:
 def run(state: dict | None = None) -> dict:
     state = dict(state or {})
     logs = load_df(state.get("logs_path", PATHS["logs"]))
-    logs["timestamp"] = pd.to_datetime(logs["timestamp"], format="mixed", errors="coerce")
+    if not pd.api.types.is_datetime64_any_dtype(logs["timestamp"]):
+        logs["timestamp"] = pd.to_datetime(logs["timestamp"], format="mixed", errors="coerce")
     logs = logs.dropna(subset=["timestamp"])
     stats, has_normal = template_statistics(logs)
     bursts = template_bursts(logs)

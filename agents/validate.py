@@ -32,7 +32,8 @@ def _prf(tp: int, fp: int, fn: int) -> dict:
 def run(state: dict | None = None) -> dict:
     state = dict(state or {})
     logs = load_df(state.get("logs_path", PATHS["logs"]))
-    logs["timestamp"] = pd.to_datetime(logs["timestamp"])
+    if not pd.api.types.is_datetime64_any_dtype(logs["timestamp"]):
+        logs["timestamp"] = pd.to_datetime(logs["timestamp"])
     anomalies = json.loads(ANOM.read_text(encoding="utf-8")) if ANOM.exists() else {"episodes": []}
     eps = anomalies.get("episodes", [])
     out: dict = {"labels_available": bool("label" in logs and logs["label"].sum() > 0)}
@@ -59,12 +60,13 @@ def run(state: dict | None = None) -> dict:
         tp = len(flagged & labelled & test)
         fp = len((flagged & test) - labelled)
         fn = len((labelled & test) - flagged)
+        ent_max_ts = logs[logs["instance_id"].notna()].groupby("instance_id")["timestamp"].max()
         rows = []
         for ent in sorted(labelled & test):
             e = next((x for x in eps if x["type"] == "entity" and x["entity_id"] == ent), None)
             rows.append({"entity_id": ent, "detected": e is not None,
                          "first_warning": e.get("first_warning") if e else None,
-                         "failure_time": str(logs.loc[logs["instance_id"] == ent, "timestamp"].max()),
+                         "failure_time": str(ent_max_ts.get(ent)),
                          "lead_time_s": e.get("lead_time_s") if e else None,
                          "reason": e.get("reason") if e else None})
         leads = [r["lead_time_s"] for r in rows if r["lead_time_s"] is not None]

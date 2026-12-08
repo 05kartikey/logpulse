@@ -186,8 +186,8 @@ def correlate_pair(a: dict, b: dict) -> dict:
             "factors": {k: round(v, 4) for k, v in factors.items()}, "reasons": reasons}
 
 
-def pair_features(f: dict, logs: pd.DataFrame) -> dict:
-    ev = related_events([f], logs)
+def pair_features(f: dict, logs: pd.DataFrame, idx: dict | None = None) -> dict:
+    ev = related_events([f], logs, idx=idx)
     lv = ev["level"].astype(str).str.upper() if len(ev) else pd.Series(dtype=str)
     prob = ev[lv.isin(PROBLEM)] if len(ev) else ev
     return {"id": f["finding_id"], "start": f["window_start"], "end": f["window_end"], "service": f["service"],
@@ -198,8 +198,8 @@ def pair_features(f: dict, logs: pd.DataFrame) -> dict:
             "entity_id": f.get("entity_id")}
 
 
-def pairwise(findings: list[dict], logs: pd.DataFrame) -> list[dict]:
-    feats = [pair_features(f, logs) for f in findings]
+def pairwise(findings: list[dict], logs: pd.DataFrame, idx: dict | None = None) -> list[dict]:
+    feats = [pair_features(f, logs, idx=idx) for f in findings]
     out = []
     for i in range(len(feats)):
         for j in range(i + 1, len(feats)):
@@ -302,23 +302,55 @@ def group_findings(findings: list[dict], gap_min: int = GROUP_GAP_MIN) -> list[l
     return groups
 
 
-def related_events(group: list[dict], logs: pd.DataFrame) -> pd.DataFrame:
+def _build_log_index(logs: pd.DataFrame, need_vm: bool = True, need_svc: bool = True) -> dict:
+    vm_m = logs["instance_id"].notna() if need_vm else pd.Series(False, index=logs.index)
+    req_m = logs["request_id"].notna() if need_vm else pd.Series(False, index=logs.index)
+    svc_s = logs["service"].astype(str) if need_svc else pd.Series(dtype=str)
+    prob_m = logs["level"].astype(str).str.upper().isin(PROBLEM) if need_svc else pd.Series(False, index=logs.index)
+    return {
+        "by_vm": {k: g for k, g in logs[vm_m].groupby(logs.loc[vm_m, "instance_id"].astype(str), sort=False)} if need_vm and vm_m.any() else {},
+        "by_req": {k: g for k, g in logs[req_m].groupby(logs.loc[req_m, "request_id"].astype(str), sort=False)} if need_vm and req_m.any() else {},
+        "by_svc": {k: g for k, g in logs.groupby(svc_s, sort=False)} if need_svc else {},
+        "by_svc_prob": {k: g for k, g in logs[prob_m].groupby(svc_s[prob_m], sort=False)} if need_svc and prob_m.any() else {},
+    }
+
+
+def related_events(group: list[dict], logs: pd.DataFrame, idx: dict | None = None) -> pd.DataFrame:
     parts = []
+    empty = logs.iloc[0:0]
     for f in group:
         if f.get("entity_id"):
-            vm = logs[logs["instance_id"].astype(str) == str(f["entity_id"])]
+            eid = str(f["entity_id"])
+            vm = idx["by_vm"].get(eid, empty) if idx is not None else logs[logs["instance_id"].astype(str) == eid]
             reqs = [r for r in vm["request_id"].dropna().unique() if REQ_VMS.get(r, 0) <= 1]  # skip shared background tasks
-            via = logs[logs["request_id"].isin(reqs)] if len(reqs) else vm.iloc[0:0]
+            if len(reqs):
+                if idx is not None:
+                    req_parts = [idx["by_req"][str(r)] for r in reqs if str(r) in idx["by_req"]]
+                    via = pd.concat(req_parts) if req_parts else vm.iloc[0:0]
+                else:
+                    via = logs[logs["request_id"].isin(reqs)]
+            else:
+                via = vm.iloc[0:0]
             parts += [vm.assign(link_type="same VM"), via.assign(link_type="same request")]
         else:
             s, e = pd.Timestamp(f["window_start"]), pd.Timestamp(f["window_end"])
-            m = (logs["timestamp"] >= s) & (logs["timestamp"] < e) & \
-                logs["level"].astype(str).str.upper().isin(PROBLEM)
             svcs = set(str(f["service"]).split(", "))
-            hit = logs[m & logs["service"].astype(str).isin(svcs)]
-            if hit.empty and "response_time" in logs:  # e.g. a latency spike: show the slowest requests instead
-                w = logs[(logs["timestamp"] >= s) & (logs["timestamp"] < e) & logs["service"].astype(str).isin(svcs)]
-                hit = w.nlargest(10, "response_time") if w["response_time"].notna().any() else w.head(0)
+            if idx is not None:
+                p_parts = [idx["by_svc_prob"][sv] for sv in svcs if sv in idx["by_svc_prob"]]
+                cand = pd.concat(p_parts) if p_parts else empty
+                hit = cand[(cand["timestamp"] >= s) & (cand["timestamp"] < e)] if len(cand) else empty
+                if hit.empty and "response_time" in logs:
+                    w_parts = [idx["by_svc"][sv] for sv in svcs if sv in idx["by_svc"]]
+                    wcand = pd.concat(w_parts) if w_parts else empty
+                    w = wcand[(wcand["timestamp"] >= s) & (wcand["timestamp"] < e)] if len(wcand) else empty
+                    hit = w.nlargest(10, "response_time") if len(w) and w["response_time"].notna().any() else w.head(0)
+            else:
+                m = (logs["timestamp"] >= s) & (logs["timestamp"] < e) & \
+                    logs["level"].astype(str).str.upper().isin(PROBLEM)
+                hit = logs[m & logs["service"].astype(str).isin(svcs)]
+                if hit.empty and "response_time" in logs:  # e.g. a latency spike: show the slowest requests instead
+                    w = logs[(logs["timestamp"] >= s) & (logs["timestamp"] < e) & logs["service"].astype(str).isin(svcs)]
+                    hit = w.nlargest(10, "response_time") if w["response_time"].notna().any() else w.head(0)
             parts.append(hit.assign(link_type="same window"))
     if not parts:
         return logs.iloc[0:0]
@@ -350,18 +382,24 @@ def run(state: dict | None = None) -> dict:
         raise FileNotFoundError("findings.json not found – run the Incident Agent first.")
     findings = [f for f in json.loads(fp.read_text(encoding="utf-8")).get("findings", []) if not f.get("is_benign_noise")]
     logs = load_df(state.get("logs_path", PATHS["logs"]))
-    logs["timestamp"] = pd.to_datetime(logs["timestamp"], format="mixed", errors="coerce")
+    if not pd.api.types.is_datetime64_any_dtype(logs["timestamp"]):
+        logs["timestamp"] = pd.to_datetime(logs["timestamp"], format="mixed", errors="coerce")
     for c in ("request_id", "instance_id"):
         if c not in logs:
             logs[c] = None
 
     global REQ_VMS
     REQ_VMS = logs.dropna(subset=["request_id"]).groupby("request_id")["instance_id"].nunique().to_dict()
+    idx = _build_log_index(
+        logs,
+        need_vm=any(f.get("entity_id") for f in findings),
+        need_svc=any(not f.get("entity_id") for f in findings),
+    ) if len(findings) > 3 else None
     deps = observed_dependencies(logs)
     hosts_by = known_hosts(logs)
     incidents = []
     for n, g in enumerate(group_findings(findings), 1):
-        ev = related_events(g, logs)
+        ev = related_events(g, logs, idx=idx)
         lv = ev["level"].astype(str).str.upper() if len(ev) else pd.Series(dtype=str)
         prob = ev[lv.isin(PROBLEM)] if len(ev) else ev
         root = None
@@ -402,7 +440,7 @@ def run(state: dict | None = None) -> dict:
             "impact": impact(g, ev),
             "timeline": timeline(ev)})
     incidents.sort(key=lambda i: (-SEV.get(i["severity"], 0), -i["severity_score"]))
-    pairs = pairwise(findings, logs) if len(findings) <= 150 else []
+    pairs = pairwise(findings, logs, idx=idx) if len(findings) <= 150 else []
     for inc in incidents:
         members = set(inc["findings"])
         inc["pair_scores"] = [p for p in pairs if p["from"] in members and p["to"] in members][:10]

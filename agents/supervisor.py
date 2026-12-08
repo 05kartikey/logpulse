@@ -15,6 +15,7 @@ import importlib
 import json
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from agents.io_utils import PROCESSED
@@ -92,7 +93,7 @@ def _note(name: str, state: dict) -> str:
     return ""
 
 
-def run_agent(name: str, state: dict, trace: list | None = None) -> dict:
+def run_agent(name: str, state: dict, trace: list | None = None, write: bool = True) -> dict:
     """Run one agent. Required agents re-raise on failure; others are recorded and skipped."""
     role, required = next(((r, req) for n, r, req in AGENTS if n == name), (name, False))
     t0 = time.time()
@@ -118,7 +119,8 @@ def run_agent(name: str, state: dict, trace: list | None = None) -> dict:
     entry["seconds"] = round(time.time() - t0, 2)
     if trace is not None:
         trace.append(entry)
-        write_trace(trace)
+        if write:
+            write_trace(trace)
     return state
 
 
@@ -131,9 +133,52 @@ def write_trace(trace: list) -> None:
 
 
 def run_all(state: dict | None = None, names: list[str] | None = None) -> dict:
-    """Run the agents in order without LangGraph (used by the dashboard and as the fallback)."""
+    """Run the agents in order (with parallel execution for independent stages when running full pipeline)."""
     state, trace = dict(state or {}), []
-    for name in names or [n for n, _, _ in AGENTS]:
-        state = run_agent(name, state, trace)
+    if names is not None:
+        for name in names:
+            state = run_agent(name, state, trace)
+        state["trace"] = trace
+        return state
+
+    # Default 12-agent DAG: run independent agents concurrently while keeping trace order canonical.
+    order = [n for n, _, _ in AGENTS]
+    default_dag = [
+        ["parser"],
+        ["metrics"],
+        ["patterns", "trends", "anomaly"],
+        ["validate", "incidents"],
+        ["correlation"],
+        ["prediction"],
+        ["advisor"],
+        ["log_report"],
+        ["verify"],
+    ]
+    if [n for stage in default_dag for n in stage] != order:
+        for name in order:
+            state = run_agent(name, state, trace)
+        state["trace"] = trace
+        return state
+
+    # Only fan out parallel threads on large datasets (>=20k lines); on smaller logs thread/GIL overhead exceeds gain.
+    use_parallel = (state.get("parser_stats") or {}).get("lines_parsed", 0) >= 20_000
+    for stage in default_dag:
+        if len(stage) == 1 or not use_parallel:
+            for name in stage:
+                state = run_agent(name, state, trace)
+                if name == "parser":
+                    use_parallel = (state.get("parser_stats") or {}).get("lines_parsed", 0) >= 20_000
+        else:
+            base = dict(state)
+            trace_lists = {n: [] for n in stage}
+            with ThreadPoolExecutor(max_workers=len(stage)) as pool:
+                futs = [(n, pool.submit(run_agent, n, dict(base), trace_lists[n], False)) for n in stage]
+                results = [(n, f.result()) for n, f in futs]
+            for n, new_s in results:
+                for k, v in new_s.items():
+                    if k not in base or v is not base[k]:
+                        state[k] = v
+                trace.extend(trace_lists[n])
+            write_trace(trace)
     state["trace"] = trace
     return state

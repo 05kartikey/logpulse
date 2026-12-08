@@ -49,9 +49,17 @@ def bucket_minutes(span: pd.Timedelta) -> int:
     return 1440
 
 
+_SERIES_CACHE: tuple | None = None
+
+
 def service_series(w: pd.DataFrame) -> dict[tuple, tuple[pd.DataFrame, int]]:
     """One series per (source, service): separate runs (e.g. normal vs abnormal files) are never joined
     across the gap between them. The bucket size is chosen from each series' own time span."""
+    global _SERIES_CACHE
+    sig = (len(w), w["window_start"].min(), w["window_start"].max(), float(w["log_count"].sum())) if len(w) else (0,)
+    if _SERIES_CACHE is not None and _SERIES_CACHE[0] == sig:
+        return {k: (s.copy(deep=False), m) for k, (s, m) in _SERIES_CACHE[1].items()}
+
     agg = {"log_count": "sum", "error_count": "sum", "warn_count": "sum"}
     for c in ("resp_p95", "op_seconds_mean"):
         if c in w:
@@ -66,29 +74,46 @@ def service_series(w: pd.DataFrame) -> dict[tuple, tuple[pd.DataFrame, int]]:
         s["problem_lines"] = s["error_count"] + s["warn_count"]
         s["problem_rate"] = s["problem_lines"] / s["log_count"]
         out[(src, svc)] = (s, minutes)
+    _SERIES_CACHE = (sig, {k: (s.copy(deep=False), m) for k, (s, m) in out.items()})
     return out
+
+
+_T_VEC = np.arange(TREND_BUCKETS, dtype=float)
+_T_CENTER = _T_VEC - _T_VEC.mean()
+_T_VAR = float((_T_CENTER ** 2).sum())
 
 
 def find_trends(s: pd.DataFrame, svc: str, minutes: int, source: str = "") -> list[dict]:
     found = []
-    t = np.arange(TREND_BUCKETS, dtype=float)
     for metric, (label, floor) in METRICS.items():
         if metric not in s or s[metric].notna().sum() < TREND_BUCKETS + 3:
             continue
         x = s[metric].astype(float).ffill().rolling(3, min_periods=1).median()
         base = x.shift(TREND_BUCKETS).rolling(BASELINE_BUCKETS, min_periods=max(3, BASELINE_BUCKETS // 4)).median()
         base = base.fillna(x.expanding().median().shift(TREND_BUCKETS))
-        vals, hits = x.to_numpy(), []
-        for i in range(TREND_BUCKETS - 1, len(x)):
-            y, b = vals[i - TREND_BUCKETS + 1:i + 1], base.iat[i]
-            if np.isnan(y).any() or pd.isna(b):
-                continue
-            slope, icpt = np.polyfit(t, y, 1)
-            ss_tot = ((y - y.mean()) ** 2).sum()
-            r2 = 1 - ((y - (slope * t + icpt)) ** 2).sum() / ss_tot if ss_tot > 0 else 0.0
-            rise, cur, ref = slope * (TREND_BUCKETS - 1), y[-1], max(b, floor)
-            if r2 >= MIN_R2 and slope > 0 and rise >= REL_RISE * ref and cur >= REL_LEVEL * ref and cur - b >= floor:
-                hits.append((i, float(slope), float(r2), float(b), float(y[0]), float(cur)))
+        vals = x.to_numpy()
+        base_arr = base.to_numpy()
+        if len(vals) < TREND_BUCKETS:
+            continue
+        Y = np.lib.stride_tricks.sliding_window_view(vals, TREND_BUCKETS)
+        b_win = base_arr[TREND_BUCKETS - 1:]
+        valid = (~np.isnan(Y).any(axis=1)) & (~np.isnan(b_win))
+        Y_v = Y[valid]
+        b_v = b_win[valid]
+        idxs = np.flatnonzero(valid) + (TREND_BUCKETS - 1)
+        hits = []
+        if len(Y_v):
+            dy = Y_v - Y_v.mean(axis=1, keepdims=True)
+            slopes = (dy * _T_CENTER).sum(axis=1) / _T_VAR
+            ss_tot = (dy ** 2).sum(axis=1)
+            resid = dy - slopes[:, None] * _T_CENTER
+            r2s = np.where(ss_tot > 0, 1.0 - (resid ** 2).sum(axis=1) / np.where(ss_tot > 0, ss_tot, 1.0), 0.0)
+            rises = slopes * (TREND_BUCKETS - 1)
+            curs = Y_v[:, -1]
+            refs = np.maximum(b_v, floor)
+            ok = (r2s >= MIN_R2) & (slopes > 0) & (rises >= REL_RISE * refs) & (curs >= REL_LEVEL * refs) & (curs - b_v >= floor)
+            for pos in np.flatnonzero(ok):
+                hits.append((int(idxs[pos]), float(slopes[pos]), float(r2s[pos]), float(b_v[pos]), float(Y_v[pos, 0]), float(curs[pos])))
         # merge neighbouring buckets into one trend
         run: list = []
         for h in hits + [None]:
@@ -115,7 +140,8 @@ def find_trends(s: pd.DataFrame, svc: str, minutes: int, source: str = "") -> li
 def run(state: dict | None = None) -> dict:
     state = dict(state or {})
     w = load_df(state.get("windows_path", PATHS["windows"]))
-    w["window_start"] = pd.to_datetime(w["window_start"], format="mixed", errors="coerce")
+    if not pd.api.types.is_datetime64_any_dtype(w["window_start"]):
+        w["window_start"] = pd.to_datetime(w["window_start"], format="mixed", errors="coerce")
     w = w.dropna(subset=["window_start"])
     trends, sizes = [], set()
     for (src, svc), (s, minutes) in service_series(w).items():

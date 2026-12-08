@@ -90,15 +90,17 @@ def window_anomalies(w: pd.DataFrame, logs: pd.DataFrame, rare: set) -> list[dic
         return []
 
     episodes = []
+    empty_logs = logs.iloc[0:0]
+    by_ss = {k: g for k, g in logs.groupby([logs["source"].astype(str), logs["service"].astype(str)], sort=False)}
     for (src, svc), g in flagged.groupby(["source", "service"]):
         g = g.sort_values("window_start")
         gap = g["window_start"].diff().dt.total_seconds().fillna(0) > 180
+        ss_logs = by_ss.get((str(src), str(svc)), empty_logs)
         for _, ep in g.groupby(gap.cumsum()):
             start, end = ep["window_start"].min(), ep["window_start"].max() + pd.Timedelta(minutes=1)
             peak = ep.loc[ep["score_z"].idxmax()]
             signals = sorted({WINDOW_SIGNALS[s] for s in ep["top_signal"]})
-            lines = logs[(logs["service"] == svc) & (logs["source"] == src) &
-                         (logs["timestamp"] >= start) & (logs["timestamp"] < end)]
+            lines = ss_logs[(ss_logs["timestamp"] >= start) & (ss_logs["timestamp"] < end)] if len(ss_logs) else ss_logs
             new_events = lines.loc[lines["template_id"].isin(rare), "template"].drop_duplicates().head(2).tolist()
             reason = f"{WINDOW_SIGNALS[peak['top_signal']]} {peak['score_z']:.1f}σ above its 60-min baseline"
             if len(signals) > 1:
@@ -168,17 +170,19 @@ def entity_anomalies(inst: pd.DataFrame, logs: pd.DataFrame, rare: set) -> tuple
 
     ref = inst.loc[train_mask, feats]
     med, spread = ref.median(), ref.quantile(0.9) - ref.quantile(0.1) + 1e-9
+    by_ent = {k: g.sort_values("timestamp") for k, g in ent_logs.groupby("instance_id", sort=False)}
+    tmpl_map = logs.drop_duplicates("template_id").set_index("template_id")["template"].to_dict()
     out = []
     for _, row in inst[inst["flag"]].sort_values("score", ascending=False).head(150).iterrows():
-        lines = ent_logs[ent_logs["instance_id"] == row["instance_id"]].sort_values("timestamp")
+        lines = by_ent[row["instance_id"]]
         dev = ((row[feats] - med) / spread).abs().sort_values(ascending=False)
         top = [f for f in dev.index[:3] if dev[f] > 0.5]
         parts = []
         for f in top:
             name = f.replace("cnt_", "event ") if f.startswith("cnt_") else f.replace("_", " ")
             if f.startswith("cnt_"):
-                tmpl = logs.loc[logs["template_id"] == f[4:], "template"].head(1)
-                name = f"'{tmpl.iloc[0][:60]}'" if len(tmpl) else name
+                tmpl = tmpl_map.get(f[4:])
+                name = f"'{tmpl[:60]}'" if tmpl else name
             parts.append(f"{name}: {row[f]:g} (normal ≈ {med[f]:g})")
         if row["n_rare_events"] > 0:
             parts.insert(0, f"{int(row['n_rare_events'])} rare/unseen events")
@@ -209,9 +213,11 @@ def entity_anomalies(inst: pd.DataFrame, logs: pd.DataFrame, rare: set) -> tuple
 def run(state: dict | None = None) -> dict:
     state = dict(state or {})
     logs = load_df(state.get("logs_path", PATHS["logs"]))
-    logs["timestamp"] = pd.to_datetime(logs["timestamp"])
+    if not pd.api.types.is_datetime64_any_dtype(logs["timestamp"]):
+        logs["timestamp"] = pd.to_datetime(logs["timestamp"])
     w = load_df(state.get("windows_path", PATHS["windows"]))
-    w["window_start"] = pd.to_datetime(w["window_start"])
+    if not pd.api.types.is_datetime64_any_dtype(w["window_start"]):
+        w["window_start"] = pd.to_datetime(w["window_start"])
     inst_path = state["instances_path"] if "instances_path" in state else PATHS["instances"]
     try:
         inst = load_df(inst_path) if inst_path else None

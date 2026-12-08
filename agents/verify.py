@@ -19,6 +19,7 @@ Run alone:  python -m agents.verify
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 import json
 import re
 from pathlib import Path
@@ -62,13 +63,27 @@ def allowed_numbers(facts) -> set:
     return out
 
 
-def unknown_numbers(text: str, allowed: set) -> list[str]:
+def _is_close(v: float, sorted_allowed: list[float]) -> bool:
+    if not sorted_allowed:
+        return False
+    pos = bisect_left(sorted_allowed, v)
+    # Check nearest neighbors and a tiny surrounding window for relative tolerance edge cases
+    lo = max(0, pos - 2)
+    hi = min(len(sorted_allowed), pos + 3)
+    for a in sorted_allowed[lo:hi]:
+        if abs(v - a) <= max(0.051, abs(a) * 0.005):
+            return True
+    return False
+
+
+def unknown_numbers(text: str, allowed) -> list[str]:
     bad = []
+    sorted_allowed = allowed if isinstance(allowed, list) else sorted(allowed)
     for tok in NUM_RX.findall(TS_RX.sub(" ", text)):
         v = _to_float(tok)
         if v is None:
             continue
-        if not any(abs(v - a) <= max(0.051, abs(a) * 0.005) for a in allowed):
+        if not _is_close(v, sorted_allowed):
             bad.append(tok)
     return bad
 
@@ -105,17 +120,20 @@ class Checker:
                  own_service: str | None = None, known_services: set | None = None):
         blob = json.dumps(facts, default=str, ensure_ascii=False)
         self.numbers = allowed_numbers(facts)
+        self.sorted_numbers = sorted(self.numbers)
         self.stamps = _timestamps(blob)
         self.evidence = evidence if evidence is not None else re.findall(r'"([^"]{12,})"', blob)
         self.blob = blob
         self.confirmed_allowed = ("confirmed incident" in blob) if confirmed_allowed is None else confirmed_allowed
         self.own, self.known = own_service, known_services or set()
+        self.other_svc_rxs = [(s, re.compile(rf"\b{re.escape(s)}\b")) for s in self.known
+                              if self.own and s != self.own and s not in self.own]
         self.metrics = metric_values(facts)
 
     def check(self, text: str) -> list[str]:
         text = LIST_MARK.sub("", text)
         problems = []
-        nums = unknown_numbers(text, self.numbers)
+        nums = unknown_numbers(text, self.sorted_numbers)
         if nums:
             problems.append(f"numbers not in the facts: {', '.join(nums[:5])}")
         ts = unknown_timestamps(text, self.stamps)
@@ -137,7 +155,7 @@ class Checker:
             elif not any(abs(v - r) <= 0.006 for r in real):
                 problems.append(f"{key} {num}{pct} does not match the validation result")
         if self.own:
-            others = [s for s in self.known if s != self.own and s not in self.own and re.search(rf"\b{re.escape(s)}\b", text)]
+            others = [s for s, rx in self.other_svc_rxs if rx.search(text)]
             if others:
                 problems.append(f"mentions other services: {', '.join(sorted(others))}")
         return problems

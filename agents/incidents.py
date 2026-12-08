@@ -161,10 +161,19 @@ def classify(ep: dict) -> tuple[str, str, list[str]]:
     return BY_KIND.get(_kind(ep), DEFAULT)
 
 
-def _scope(ep: dict, logs: pd.DataFrame) -> pd.DataFrame:
+def _scope(ep: dict, logs: pd.DataFrame, by_vm: dict | None = None,
+           by_ss: dict | None = None, by_svc: dict | None = None) -> pd.DataFrame:
     if ep["type"] == "entity" and ep.get("entity_id"):
+        if by_vm is not None:
+            return by_vm.get(str(ep["entity_id"]), logs.iloc[0:0])
         return logs[logs["instance_id"].astype(str) == str(ep["entity_id"])]
     start, end = pd.Timestamp(ep["start"]), pd.Timestamp(ep["end"])
+    if by_ss is not None and ep.get("source"):
+        sub = by_ss.get((str(ep["service"]), str(ep["source"])), logs.iloc[0:0])
+        return sub[(sub["timestamp"] >= start) & (sub["timestamp"] < end)] if len(sub) else sub
+    if by_svc is not None and not ep.get("source"):
+        sub = by_svc.get(str(ep["service"]), logs.iloc[0:0])
+        return sub[(sub["timestamp"] >= start) & (sub["timestamp"] < end)] if len(sub) else sub
     m = (logs["service"].astype(str) == str(ep["service"])) & (logs["timestamp"] >= start) & (logs["timestamp"] < end)
     if ep.get("source"):
         m &= logs["source"].astype(str) == str(ep["source"])
@@ -176,15 +185,16 @@ def _early(ep: dict, trends: list, problems: list) -> tuple[list[str], dict | No
     start, end = pd.Timestamp(ep["start"]), pd.Timestamp(ep["end"])
     svcs = set(str(ep["service"]).split(", "))
     extra, first = [], None
+    win_lo = start - pd.Timedelta(hours=1)
     for t in trends:
-        ts, te = pd.Timestamp(t["start"]), pd.Timestamp(t["end"])
-        if t["service"] in svcs and ts <= end and te >= start - pd.Timedelta(hours=1):
+        ts, te = t.get("_ts") or pd.Timestamp(t["start"]), t.get("_te") or pd.Timestamp(t["end"])
+        if t["service"] in svcs and ts <= end and te >= win_lo:
             extra.append(f"rising trend: {t['label']}")
             if ts < start and (first is None or ts < pd.Timestamp(first["time"])):
                 first = {"time": str(ts), "what": t["reason"]}
     for p in problems:
-        fs = pd.Timestamp(p["first_seen"])
-        if any(s in str(p.get("services", "")) for s in svcs) and start - pd.Timedelta(hours=1) <= fs <= end:
+        fs = p.get("_fs") or pd.Timestamp(p["first_seen"])
+        if any(s in str(p.get("services", "")) for s in svcs) and win_lo <= fs <= end:
             extra.append("new problem type")
             if fs < start and (first is None or fs < pd.Timestamp(first["time"])):
                 first = {"time": str(fs), "what": f"new problem type: {p['template'][:120]}"}
@@ -232,13 +242,32 @@ def run(state: dict | None = None) -> dict:
         raise FileNotFoundError("anomalies.json not found – run the Anomaly Agent first.")
     episodes = anomalies.get("episodes", []) if isinstance(anomalies, dict) else anomalies
     logs = load_df(state.get("logs_path", PATHS["logs"]))
-    logs["timestamp"] = pd.to_datetime(logs["timestamp"], format="mixed", errors="coerce")
+    if not pd.api.types.is_datetime64_any_dtype(logs["timestamp"]):
+        logs["timestamp"] = pd.to_datetime(logs["timestamp"], format="mixed", errors="coerce")
     trends = (_load_json("trends.json") or {}).get("trends", [])
     problems = (_load_json("patterns.json") or {}).get("new_problem_types", [])
+    for t in trends:
+        t["_ts"], t["_te"] = pd.Timestamp(t["start"]), pd.Timestamp(t["end"])
+    for p in problems:
+        p["_fs"] = pd.Timestamp(p["first_seen"])
+
+    if len(episodes) > 3:
+        need_vm = any(ep["type"] == "entity" and ep.get("entity_id") for ep in episodes)
+        need_win = any(not (ep["type"] == "entity" and ep.get("entity_id")) for ep in episodes)
+        vm_mask = logs["instance_id"].notna() if (need_vm and "instance_id" in logs) else pd.Series(False, index=logs.index)
+        by_vm = {k: g for k, g in logs[vm_mask].groupby(logs.loc[vm_mask, "instance_id"].astype(str), sort=False)} if vm_mask.any() else ({} if need_vm else None)
+        if need_win:
+            svc_s, src_s = logs["service"].astype(str), logs["source"].astype(str)
+            by_ss = {k: g for k, g in logs.groupby([svc_s, src_s], sort=False)}
+            by_svc = {k: g for k, g in logs.groupby(svc_s, sort=False)}
+        else:
+            by_ss = by_svc = None
+    else:
+        by_vm = by_ss = by_svc = None
 
     findings = []
     for n, ep in enumerate(episodes, 1):
-        scope = _scope(ep, logs)
+        scope = _scope(ep, logs, by_vm=by_vm, by_ss=by_ss, by_svc=by_svc)
         lv = scope["level"].astype(str).str.upper()
         n_err, n_warn = int(lv.isin(ERROR_LEVELS).sum()), int(lv.isin(WARN_LEVELS).sum())
         n_fail = int(scope["message"].astype(str).str.contains(FAILURE_RX, case=False, regex=True).sum())

@@ -12,7 +12,7 @@ import shutil
 import time
 from pathlib import Path
 
-from agents.io_utils import PATHS, PROCESSED, ROOT
+from agents.io_utils import PATHS, PROCESSED, ROOT, clear_cache
 from agents.supervisor import OUTPUT_FILES
 
 RAW = ROOT / "data" / "raw"
@@ -68,6 +68,7 @@ def cached(ds: dict) -> dict | None:
 
 def activate(ds: dict) -> dict:
     """Make a cached dataset the active one (copy its files into data/processed/)."""
+    clear_cache()
     src = CACHE / ds["id"]
     meta = json.loads((src / "run.json").read_text(encoding="utf-8"))
     for f in src.iterdir():
@@ -86,6 +87,7 @@ def analyse(ds: dict, names: list[str] | None = None) -> dict:
     """Run every agent (fail-safe, see agents/supervisor.py) on one dataset and cache the result."""
     from agents.supervisor import run_all
 
+    clear_cache()
     for stale in OUTPUT_FILES:
         (PROCESSED / stale).unlink(missing_ok=True)
     t0 = time.time()

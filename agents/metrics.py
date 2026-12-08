@@ -30,7 +30,8 @@ def build_windows(df: pd.DataFrame) -> pd.DataFrame:
     d["is_warn"] = d["level"].eq("WARNING") | d["level"].eq("WARN")
     d["is_5xx"] = d["http_status"].ge(500)
     d["is_4xx"] = d["http_status"].between(400, 499)
-    g = d.groupby(["source", "service", "window_start"])
+    keys = ["source", "service", "window_start"]
+    g = d.groupby(keys)
     w = g.agg(
         log_count=("message", "size"),
         error_count=("is_error", "sum"),
@@ -41,20 +42,29 @@ def build_windows(df: pd.DataFrame) -> pd.DataFrame:
         http_5xx=("is_5xx", "sum"),
         http_4xx=("is_4xx", "sum"),
         resp_mean=("response_time", "mean"),
-        resp_p95=("response_time", lambda s: s.quantile(0.95) if s.notna().any() else np.nan),
         used_ram_mb=("used_ram_mb", "last"),
         used_disk_gb=("used_disk_gb", "last"),
         used_vcpus=("used_vcpus", "last"),
         op_seconds_mean=("op_seconds", "mean"),
     ).reset_index()
+    resp_valid = d[d["response_time"].notna()]
+    if len(resp_valid):
+        r95 = resp_valid.groupby(keys)["response_time"].quantile(0.95).rename("resp_p95").reset_index()
+        w = w.merge(r95, on=keys, how="left")
+    else:
+        w["resp_p95"] = np.nan
     w["error_rate"] = w["error_count"] / w["log_count"]
     w["warn_rate"] = w["warn_count"] / w["log_count"]
 
     # rolling baselines + z-scores, per source and service, using only PAST windows
-    for col in ["log_count", "error_rate", "warn_rate", "http_5xx", "resp_p95", "op_seconds_mean"]:
-        grp = w.groupby(["source", "service"])[col]
-        mean = grp.transform(lambda s: s.shift(1).rolling(BASELINE_WINDOWS, min_periods=10).mean())
-        std = grp.transform(lambda s: s.shift(1).rolling(BASELINE_WINDOWS, min_periods=10).std())
+    roll_cols = ["log_count", "error_rate", "warn_rate", "http_5xx", "resp_p95", "op_seconds_mean"]
+    shifted = w.groupby(["source", "service"], sort=False)[roll_cols].shift(1)
+    roll = shifted.groupby([w["source"], w["service"]], sort=False).rolling(BASELINE_WINDOWS, min_periods=10)
+    means = roll.mean().reset_index(level=[0, 1], drop=True).reindex(w.index)
+    stds = roll.std().reset_index(level=[0, 1], drop=True).reindex(w.index)
+    for col in roll_cols:
+        mean = means[col]
+        std = stds[col]
         w[f"{col}_baseline"] = mean
         w[f"{col}_z"] = ((w[col] - mean) / std.replace(0, np.nan)).fillna(0.0)
     return w
@@ -81,12 +91,8 @@ def build_instance_features(df: pd.DataFrame) -> pd.DataFrame:
     ).reset_index()
     feats["duration_s"] = (feats["last_ts"] - feats["first_ts"]).dt.total_seconds()
     top = d["template_id"].value_counts().head(TOP_TEMPLATES).index
-    counts = (
-        d[d["template_id"].isin(top)]
-        .pivot_table(index="instance_id", columns="template_id", values="message", aggfunc="size", fill_value=0)
-        .add_prefix("cnt_")
-        .reset_index()
-    )
+    sub = d[d["template_id"].isin(top)]
+    counts = sub.groupby(["instance_id", "template_id"]).size().unstack(fill_value=0).add_prefix("cnt_").reset_index()
     return feats.merge(counts, on="instance_id", how="left").fillna(0)
 
 
@@ -150,7 +156,8 @@ def build_summary(df: pd.DataFrame, w: pd.DataFrame, inst: pd.DataFrame) -> dict
 def run(state: dict | None = None) -> dict:
     state = dict(state or {})
     df = load_df(state.get("logs_path", PATHS["logs"]))
-    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    if not pd.api.types.is_datetime64_any_dtype(df["timestamp"]):
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
     w = build_windows(df)
     inst = build_instance_features(df)
     wpath = save_df(w, PATHS["windows"])
