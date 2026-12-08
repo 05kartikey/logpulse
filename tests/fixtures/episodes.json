@@ -1,0 +1,68 @@
+[
+ {
+  "id": "E1",
+  "service": "nova-api",
+  "start": "2026-01-01 10:00:00",
+  "end": "2026-01-01 10:05:00",
+  "severity": "High",
+  "score": 0.9,
+  "evidence_log_ids": [
+   1,
+   2
+  ],
+  "template": "Bad response code while validating token: <NUM>",
+  "error_codes": [
+   "HTTP 503"
+  ]
+ },
+ {
+  "id": "E2",
+  "service": "nova-compute",
+  "start": "2026-01-01 10:03:00",
+  "end": "2026-01-01 10:08:00",
+  "severity": "Medium",
+  "score": 0.6,
+  "evidence_log_ids": [
+   3
+  ]
+ },
+ {
+  "id": "E3",
+  "service": "nova-compute",
+  "start": "2026-01-01 14:00:00",
+  "end": "2026-01-01 14:02:00",
+  "severity": "High",
+  "score": 0.8,
+  "evidence_log_ids": [
+   4
+  ],
+  "template": "Disk info file is invalid: qemu-img failed",
+  "error_codes": [
+   "InvalidDiskInfo"
+  ]
+ },
+ {
+  "id": "E4",
+  "service": "nova-compute",
+  "start": "2026-01-01 18:00:00",
+  "end": "2026-01-01 18:01:00",
+  "severity": "High",
+  "score": 0.85,
+  "evidence_log_ids": [
+   5
+  ],
+  "template": "Disk info file is invalid: qemu-img failed",
+  "error_codes": [
+   "InvalidDiskInfo"
+  ]
+ },
+ {
+  "id": "E5",
+  "service": "nova-scheduler",
+  "start": "2026-01-02 09:00:00",
+  "end": "2026-01-02 09:01:00",
+  "severity": "Low",
+  "score": 0.3,
+  "evidence_log_ids": []
+ }
+]

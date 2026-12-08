@@ -96,6 +96,7 @@ trace = get_json(processed / "trace.json") or []
 verification = get_json(processed / "verification.json") or {}
 correlation = get_json(processed / "correlation.json") or {}
 predictions = get_json(processed / "predictions.json") or {}
+advisor_out = get_json(processed / "advisor.json") or {}
 
 st.title("LogPulse – Predictive Incident Intelligence")
 st.caption(f"Showing: **{active['name']}** · works on any text/JSON log")
@@ -119,9 +120,9 @@ if L.empty:
     st.warning("No rows match the filters.")
     st.stop()
 
-tab_data, tab_agents, tab_over, tab_events, tab_agent, tab_anom, tab_inc, tab_corr, tab_pred, tab_custom, tab_ins = st.tabs(
-    ["Dataset", "Agents", "Overview", "Events", "Log Analysis Agent", "Anomalies", "Incidents", "Correlation",
-     "Prediction", "Custom Analysis", "Insights"])
+(tab_data, tab_agents, tab_over, tab_events, tab_agent, tab_anom, tab_inc, tab_corr, tab_pred, tab_adv, tab_custom,
+ tab_ins) = st.tabs(["Dataset", "Agents", "Overview", "Events", "Log Analysis Agent", "Anomalies", "Incidents",
+                     "Correlation", "Prediction", "Advisor", "Custom Analysis", "Insights"])
 
 
 def section_failed(name: str, e: Exception) -> None:
@@ -503,6 +504,15 @@ with tab_corr:
             c[0].metric("Incidents", sm.get("incidents", len(I)))
             c[1].metric("Spanning 2+ services", sm.get("cross_service", 0))
             c[2].metric("Events linked", f"{sm.get('events_linked', 0):,}")
+            if correlation.get("recurring"):
+                st.markdown("#### Recurring problems (same root-cause event type or error codes)")
+                R = pd.DataFrame(correlation["recurring"])
+                R["incidents"] = R["incidents"].map(", ".join)
+                R["origin"] = R.get("origin_services", R["services"]).map(lambda x: ", ".join(x) if isinstance(x, list) else x)
+                R["error_codes"] = R["error_codes"].map(lambda x: ", ".join(x) or "–")
+                st.dataframe(R[["occurrences", "label", "worst_severity", "origin", "error_codes", "first_seen",
+                                "last_seen", "incidents"]], width="stretch", hide_index=True)
+                st.markdown("#### All incidents")
             ID = pd.DataFrame(I)
             ID["root cause candidate"] = ID["root_cause_candidate"].map(lambda r: (r or {}).get("event", ""))
             ID["chain"] = ID["service_chain"].map(lambda x: " → ".join(x))
@@ -516,7 +526,12 @@ with tab_corr:
                                 f"{rc.get('level', '')} · {rc.get('message', '')[:200]}  \n"
                                 f"**Recommended action:** {inc['recommended_action']}")
                     st.caption(f"Findings: {', '.join(inc['findings'])} · {inc['requests_linked']} requests and "
-                               f"{inc['events_linked']:,} events linked")
+                               f"{inc['events_linked']:,} events linked"
+                               + (f" · error codes: {', '.join(inc['error_codes'])}" if inc.get("error_codes") else ""))
+                    if inc.get("sequence") and len(inc["sequence"]) > 1:
+                        st.caption("Order: " + " → ".join(f"{x['id']} ({x['service']}"
+                                                          + (f", +{x['lag_s']:.0f} s" if x.get('lag_s') else "") + ")"
+                                                          for x in inc["sequence"]))
                     if inc.get("timeline"):
                         st.dataframe(pd.DataFrame(inc["timeline"])[["time", "service", "level", "link", "message"]],
                                      width="stretch", hide_index=True)
@@ -545,6 +560,23 @@ with tab_pred:
             if len(SR):
                 SR["why"] = SR["why"].map(lambda w: "; ".join(w))
                 st.dataframe(SR[["service", "risk", "points", "why", "findings"]], width="stretch", hide_index=True)
+            FC = pd.DataFrame(predictions.get("forecasts", []))
+            if len(FC):
+                st.markdown("#### Forecast per service and metric")
+                st.caption("Straight line fitted to the last 12 buckets; threshold = normal level + 3 robust sigmas; "
+                           "'will cross' = expected within 6 hours.")
+                show_all = st.checkbox("Show stable metrics too", value=False)
+                if not show_all:
+                    FC = FC[FC["status"] != "stable or falling"]
+                if len(FC):
+                    st.dataframe(FC[["service", "source", "label", "status", "current", "normal", "threshold",
+                                     "slope_per_hour", "eta_hours", "r2"]], width="stretch", hide_index=True)
+                else:
+                    st.caption("All metrics are stable or falling.")
+            if predictions.get("pre_alert_windows"):
+                pa = predictions["pre_alert_windows"]
+                st.caption("Early-warning windows (strongest signal 2-3σ, just below the alert line): " +
+                           " · ".join(f"{k}: {v['total']} in total, {v['last_hour']} in the last hour" for k, v in pa.items()))
             E = pd.DataFrame(predictions.get("entities", []))
             if len(E):
                 st.markdown("#### High and medium risk VMs")
@@ -560,6 +592,54 @@ with tab_pred:
                 st.info(predictions["note"])
     except Exception as e:
         section_failed("Prediction", e)
+
+# ------------------------------------------------------------------ Advisor: recommended actions + questions
+with tab_adv:
+    try:
+        st.subheader("Advisor Agent – what to do, and why")
+        st.caption("Recommendations are built only from the other agents' results. Answers are written from those facts; "
+                   "if an LLM rewords them, every sentence is checked by the Evidence Verification Agent and anything "
+                   "not in the facts is removed.")
+        recs = advisor_out.get("recommendations", [])
+        if not recs:
+            st.info("No recommendations yet – click Re-analyse in the sidebar.")
+        else:
+            sm = advisor_out.get("summary", {})
+            c = st.columns(3)
+            c[0].metric("Act now (P1)", sm.get("p1", 0))
+            c[1].metric("Act today (P2)", sm.get("p2", 0))
+            c[2].metric("Watch (P3)", sm.get("p3", 0))
+            for r in recs:
+                icon = {"P1": "🔴", "P2": "🟠", "P3": "🟡"}.get(r["priority"], "⚪")
+                with st.expander(f"{icon} {r['id']} · {r['priority']} ({r['urgency']}) · {r['title']}"):
+                    st.markdown(f"**Do:** {r['action']}")
+                    st.markdown(f"**Why:** {r['why']}")
+                    if r.get("checks"):
+                        st.markdown("**Check:** " + " · ".join(map(str, r["checks"])))
+                    st.caption(f"Confidence {r['confidence']} · based on {', '.join(map(str, r['based_on']))}")
+                    for line in r.get("evidence") or []:
+                        st.code(str(line), language=None)
+        st.markdown("#### Ask the Advisor")
+        st.caption("Examples: why did VM 544fd51c fail? · what should I do about INC-05? · which service is at risk? · "
+                   "what keeps happening? · what should I fix first?")
+        q = st.text_input("Question", key="advisor_q", placeholder="why did VM 544fd51c fail?")
+        use_llm = st.checkbox("Let the LLM word the answer (Groq → Gemini, verified)", value=True)
+        if st.button("Ask", type="primary") and q.strip():
+            from agents import advisor
+            with st.spinner("Collecting the facts ..."):
+                res = advisor.answer(q, use_llm=use_llm)
+            st.caption(f"Answered by: {res['engine']}")
+            st.markdown(res["answer"])
+            if res.get("removed"):
+                with st.expander(f"Evidence check removed {len(res['removed'])} sentence(s)"):
+                    for x in res["removed"]:
+                        st.markdown(f"- ~~{x['sentence']}~~ – {'; '.join(x['problems'])}")
+            if res.get("llm_errors") and res["engine"].startswith("grounded"):
+                st.caption("LLM not used: " + " | ".join(res["llm_errors"]))
+            with st.expander("Facts used for this answer"):
+                st.json(res["facts"], expanded=False)
+    except Exception as e:
+        section_failed("Advisor", e)
 
 # ------------------------------------------------------------------ Custom Analysis: user-defined metrics
 with tab_custom:

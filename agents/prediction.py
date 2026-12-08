@@ -11,7 +11,13 @@ How it works (labels are never used for the prediction):
      Medium above the 95th, else Low.
   5. Explanation = the early features furthest from normal, e.g. "first 12 events took 35.5 s (normal ≈ 13.8 s)".
   6. Prediction time = time of the last early event; lead time = how long before the entity's last event that was.
-Service risk: for every service, the expected risk for the next period from its findings, early warnings and trends.
+Service forecasts: for every service and metric (warning+error share, warning+error lines, p95 response time,
+operation duration) a straight line is fitted to the last FORECAST_POINTS buckets; threshold = normal level + 3
+robust sigmas. It reports "above threshold now", "will cross within N hours" (within FORECAST_HORIZON_H), "rising"
+or "stable", with slope per hour and R².
+Early-warning windows: minutes whose strongest signal is 2-3 sigma - unusual, but below the 3-sigma alert line.
+Service risk: for every service, the expected risk for the next period from its findings, confirmed incidents,
+rising trends, new problem types, forecasts, early-warning windows and recurring problems (Correlation Agent).
 Validation (only when labels exist): how many labelled failures were predicted High, ranked, with lead time.
 
 Reads   logs.parquet, findings.json, trends.json, patterns.json (optional)
@@ -101,7 +107,83 @@ def entity_risk(f: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     return f, info
 
 
-def service_risk(logs: pd.DataFrame, findings: list, trends: list, problems: list) -> list[dict]:
+# ------------------------------------------------------------------ service forecasts (metric trajectories)
+FORECAST_POINTS = 12          # fit the last 12 buckets of each series
+FORECAST_HORIZON_H = 6        # report a threshold crossing expected within 6 hours
+PRE_ALERT_Z = (2.0, 3.0)      # "early-warning window": a signal between 2 and 3 sigma (just below the alert line)
+FORECAST_METRICS = {"problem_rate": ("warning + error share", 0.01), "problem_lines": ("warning + error lines", 2.0),
+                    "resp_p95": ("p95 response time (s)", 0.05), "op_seconds_mean": ("operation duration (s)", 0.5)}
+
+
+def forecast_series(y: pd.Series, threshold: float, minutes: int, horizon_h: float = FORECAST_HORIZON_H) -> dict:
+    """Straight-line forecast of one metric series (index = time, one value per bucket of `minutes`).
+    Returns the current fitted value, slope per hour, R², the value expected in `horizon_h` hours and,
+    if it is rising towards `threshold`, the estimated hours until it crosses it."""
+    y = y.dropna().astype(float).tail(FORECAST_POINTS)
+    if len(y) < 6:
+        return {"status": "not enough data"}
+    t = np.arange(len(y), dtype=float)
+    slope, icpt = (float(v) for v in np.polyfit(t, y.to_numpy(), 1))
+    fit = slope * t + icpt
+    ss = ((y - y.mean()) ** 2).sum()
+    r2 = float(1 - ((y.to_numpy() - fit) ** 2).sum() / ss) if ss > 0 else 0.0
+    per_hour = slope * 60 / minutes
+    now = float(fit[-1])
+    out = {"current": round(float(y.iloc[-1]), 4), "fitted_now": round(now, 4), "slope_per_hour": round(per_hour, 5),
+           "r2": round(r2, 3), "threshold": round(float(threshold), 4),
+           "expected_in_horizon": round(now + per_hour * horizon_h, 4), "horizon_h": horizon_h, "eta_hours": None}
+    if y.iloc[-1] >= threshold:
+        out["status"] = "above threshold now"
+    elif per_hour > 0 and r2 >= 0.5:
+        eta = (threshold - now) / per_hour
+        out["eta_hours"] = round(eta, 2)
+        out["status"] = "will cross within horizon" if eta <= horizon_h else "rising, not within horizon"
+    else:
+        out["status"] = "stable or falling"
+    return out
+
+
+def service_forecasts(windows: pd.DataFrame) -> list[dict]:
+    """Forecast for every (source, service, metric) series; threshold = normal level + 3 robust sigmas."""
+    from agents.trends import service_series
+
+    out = []
+    for (src, svc), (sr, minutes) in service_series(windows).items():
+        for metric, (label, floor) in FORECAST_METRICS.items():
+            if metric not in sr or sr[metric].notna().sum() < 6:
+                continue
+            x = sr[metric].astype(float)
+            med = float(x.median())
+            mad = float((x - med).abs().median()) * 1.4826
+            thr = med + max(3 * mad, floor)
+            fc = forecast_series(x, thr, minutes)
+            if "current" not in fc:
+                continue
+            out.append({"source": src, "service": svc, "metric": metric, "label": label, "bucket_minutes": minutes,
+                        "normal": round(med, 4), **fc})
+    order = {"above threshold now": 0, "will cross within horizon": 1, "rising, not within horizon": 2,
+             "stable or falling": 3}
+    return sorted(out, key=lambda r: (order.get(r["status"], 9), r.get("eta_hours") or 1e9))
+
+
+def pre_alert_windows(windows: pd.DataFrame) -> dict:
+    """Per service: windows whose strongest signal is between 2 and 3 sigma (early warning, not yet an alert),
+    in total and in the last hour of each run."""
+    zc = [c for c in windows.columns if c.endswith("_z")]
+    if not zc:
+        return {}
+    w = windows.assign(_z=windows[zc].max(axis=1))
+    hit = w[(w["_z"] >= PRE_ALERT_Z[0]) & (w["_z"] < PRE_ALERT_Z[1])]
+    end = w.groupby(w["source"].astype(str))["window_start"].transform("max")
+    recent = hit[hit["window_start"] >= end.loc[hit.index] - pd.Timedelta(hours=1)]
+    return {svc: {"total": int((hit["service"].astype(str) == svc).sum()),
+                  "last_hour": int((recent["service"].astype(str) == svc).sum())}
+            for svc in sorted(w["service"].astype(str).unique())}
+
+
+def service_risk(logs: pd.DataFrame, findings: list, trends: list, problems: list,
+                 forecasts: list | None = None, pre_alerts: dict | None = None,
+                 recurring_problems: list | None = None) -> list[dict]:
     """Expected risk per service for the next period, from what the other agents found (most recent first)."""
     out = []
     end = logs["timestamp"].max()
@@ -122,6 +204,21 @@ def service_risk(logs: pd.DataFrame, findings: list, trends: list, problems: lis
             pts += 25; why.append(f"rising trend: {tr[0]['label']}")
         if pr:
             pts += 15; why.append(f"{len(pr)} new problem type(s)")
+        fc = [f for f in (forecasts or []) if f["service"] == svc and f["status"] in
+              ("above threshold now", "will cross within horizon")]
+        if fc:
+            f0 = fc[0]
+            pts += 30
+            why.append(f"forecast: {f0['label']} above its threshold now" if f0["status"] == "above threshold now"
+                       else f"forecast: {f0['label']} reaches {f0['threshold']} in about {f0['eta_hours']} h")
+        pa = (pre_alerts or {}).get(svc, {})
+        if pa.get("last_hour", 0) >= 3:
+            pts += 10; why.append(f"{pa['last_hour']} early-warning windows (2-3σ) in the last hour")
+        rp = [r for r in (recurring_problems or []) if svc in (r.get("origin_services") or r.get("services", []))]
+        if rp:
+            pts += 15; why.append(f"recurring problem: {rp[0].get('label', rp[0]['signature'])[:70]} "
+                                  f"({rp[0]['occurrences']} times)")
+        pts = min(pts, 100)
         out.append({"service": svc, "risk": "High" if pts >= 50 else "Medium" if pts >= 20 else "Low",
                     "points": pts, "why": why or ["no recent findings, trends or new problem types"],
                     "findings": len(fs)})
@@ -136,8 +233,21 @@ def run(state: dict | None = None) -> dict:
     findings = (_load_json("findings.json") or {}).get("findings", [])
     trends = (_load_json("trends.json") or {}).get("trends", [])
     problems = (_load_json("patterns.json") or {}).get("new_problem_types", [])
+    forecasts, pre_alerts = [], {}
+    try:
+        w = load_df(state.get("windows_path", PATHS["windows"]))
+        w["window_start"] = pd.to_datetime(w["window_start"], format="mixed", errors="coerce")
+        w = w.dropna(subset=["window_start"])
+        forecasts, pre_alerts = service_forecasts(w), pre_alert_windows(w)
+    except FileNotFoundError:
+        pass
+    rec = (_load_json("correlation.json") or {}).get("recurring", [])
     out = {"method": f"Isolation Forest on each entity's first {EARLY_EVENTS} events, trained on normal runs",
-           "early_events": EARLY_EVENTS, "entities": [], "service_risk": service_risk(logs, findings, trends, problems)}
+           "early_events": EARLY_EVENTS, "entities": [],
+           "service_risk": service_risk(logs, findings, trends, problems, forecasts, pre_alerts, rec),
+           "forecasts": forecasts[:60], "pre_alert_windows": pre_alerts,
+           "forecast_rules": {"points": FORECAST_POINTS, "horizon_h": FORECAST_HORIZON_H,
+                              "threshold": "normal (median) + 3 robust sigmas (MAD)", "pre_alert_z": PRE_ALERT_Z}}
 
     f = early_features(logs) if "instance_id" in logs and logs["instance_id"].notna().any() else pd.DataFrame()
     if len(f) >= 20:
@@ -176,6 +286,8 @@ def run(state: dict | None = None) -> dict:
     v = out.get("validation", {})
     state["predictions_path"] = str(OUT)
     state["prediction_summary"] = {"high": out.get("counts", {}).get("High", 0), "medium": out.get("counts", {}).get("Medium", 0),
+                                   "forecast_alerts": sum(f["status"] in ("above threshold now", "will cross within horizon")
+                                                          for f in forecasts),
                                    "services_high": sum(s["risk"] == "High" for s in out["service_risk"]),
                                    "failures_predicted_high": v.get("failures_predicted_high"),
                                    "labelled_failures": v.get("labelled_failures")}

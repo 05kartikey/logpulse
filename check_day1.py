@@ -93,7 +93,7 @@ def main() -> int:
           F and all(x.get("recommended_action") and x.get("score_breakdown") and x.get("status") for x in F),
           f"{len(F)} findings, {f.get('summary', {}).get('confirmed', 0)} confirmed")
     v = j("verification.json") or {}
-    check("Evidence Verification: every finding passes", v.get("checked") and v.get("passed") == v.get("checked"),
+    check("Evidence Verification: every finding and recommendation passes", v.get("checked") and v.get("passed") == v.get("checked"),
           f"{v.get('passed')}/{v.get('checked')}")
     p = j("patterns.json")
     check("Pattern Agent output", p is not None and "new_problem_types" in p,
@@ -113,6 +113,22 @@ def main() -> int:
         check("Prediction: 4/4 failures predicted High from early events",
               pv.get("failures_predicted_high") == 4 and pv.get("labelled_failures") == 4,
               f"{pv.get('failures_predicted_high')}/{pv.get('labelled_failures')}, median lead {pv.get('median_lead_time_s')} s")
+    ad = j("advisor.json") or {}
+    recs = ad.get("recommendations", [])
+    check("Advisor Agent: prioritised recommendations with action and why",
+          bool(recs) and all(r.get("action") and r.get("why") for r in recs) if a.get("episodes") else True,
+          f"{len(recs)} recommendations")
+    try:
+        from agents.advisor import answer
+        res = answer("what should I fix first?", use_llm=False)
+        check("Advisor answers a question from the facts", len(res["answer"]) > 20, res["engine"])
+    except Exception as e:
+        check("Advisor answers a question", False, str(e))
+    try:
+        r2 = subprocess.run([sys.executable, str(ROOT / "tests" / "run_tests.py")], cwd=ROOT, capture_output=True, text=True)
+        check("Mock-fixture tests (tests/run_tests.py)", r2.returncode == 0, (r2.stdout.strip().splitlines() or [""])[-1])
+    except Exception as e:
+        check("Mock-fixture tests", False, str(e))
     r = j("log_analysis_report.json") or {}
     check("Log Analysis report", bool(r.get("headline")), r.get("headline", ""))
 
@@ -139,7 +155,7 @@ def main() -> int:
     for name, ok, detail in results:
         print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
     failed = [n for n, ok, _ in results if not ok]
-    print(f"\n{'DAY 1 READY – all ' + str(len(results)) + ' checks passed' if not failed else str(len(failed)) + ' check(s) FAILED'}")
+    print(f"\n{'LOGPULSE READY – all ' + str(len(results)) + ' checks passed' if not failed else str(len(failed)) + ' check(s) FAILED'}")
     return 0 if not failed else 1
 
 

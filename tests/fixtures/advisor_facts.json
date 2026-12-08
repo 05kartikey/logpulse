@@ -1,0 +1,102 @@
+{
+ "findings": [
+  {
+   "finding_id": "F-01",
+   "title": "Disk / image cache problem \u2013 VM abc12345-0000",
+   "service": "nova-compute",
+   "entity_id": "abc12345-0000",
+   "severity": "High",
+   "severity_score": 90,
+   "status": "confirmed incident",
+   "confidence": 0.84,
+   "is_benign_noise": false,
+   "window_start": "2026-01-01 14:00:00",
+   "explanation": "Disk / image cache problem on VM abc12345-0000 (nova-compute) from 2026-01-01 14:00:00 to 2026-01-01 14:02:00. Severity 90/100 (High); status: confirmed incident.",
+   "recommended_action": "Check the image cache disk and run the image cache cleanup.",
+   "checks": [
+    "Free space on _base"
+   ],
+   "evidence": [
+    "2026-01-01 14:00:05 ERROR nova-compute: Disk info file is invalid"
+   ],
+   "facts": {
+    "severity_score": 90,
+    "start": "2026-01-01 14:00:00",
+    "end": "2026-01-01 14:02:00"
+   }
+  }
+ ],
+ "correlation": {
+  "incidents": [
+   {
+    "incident_id": "INC-01",
+    "title": "Disk / image cache problem",
+    "findings": [
+     "F-01"
+    ],
+    "vms": [
+     "abc12345-0000"
+    ],
+    "service_chain": [
+     "nova-api",
+     "nova-compute"
+    ],
+    "origin_service": "nova-compute",
+    "root_cause_candidate": {
+     "time": "2026-01-01 14:00:05",
+     "service": "nova-compute",
+     "message": "Disk info file is invalid"
+    },
+    "recommended_action": "Check the image cache disk and run the image cache cleanup.",
+    "severity": "High",
+    "status": "confirmed incident",
+    "requests_linked": 2,
+    "events_linked": 30,
+    "timeline": []
+   }
+  ],
+  "recurring": []
+ },
+ "predictions": {
+  "entities": [
+   {
+    "entity_id": "abc12345-0000",
+    "risk": "High",
+    "risk_pct": 84,
+    "reason": "longest gap between two events (s): 34.6 (normal \u2248 13.1)",
+    "predicted_at": "2026-01-01 13:59:30",
+    "lead_time_s": 29.5,
+    "early_events": 12,
+    "in_training": false
+   }
+  ],
+  "service_risk": [
+   {
+    "service": "nova-compute",
+    "risk": "High",
+    "points": 75,
+    "why": [
+     "a confirmed incident in this period"
+    ]
+   }
+  ]
+ },
+ "report": {
+  "health": "Critical",
+  "headline": "Critical: 1 anomalies",
+  "findings": [
+   "Analysed 1,000 log lines."
+  ],
+  "services": []
+ },
+ "validation": {
+  "entity_level": {
+   "true_positives": 4,
+   "labelled_failures": 4,
+   "false_positives": 1,
+   "precision": 0.8,
+   "recall": 1.0,
+   "f1": 0.889
+  }
+ }
+}

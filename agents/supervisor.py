@@ -6,7 +6,8 @@
 - Every run writes data/processed/trace.json: per agent its role, status (ok / failed / skipped), seconds,
   a one-line note on what it produced, and the error message if it failed. The dashboard shows this trace.
 
-Day 2 agents: correlation and prediction run in the pipeline; the advisor answers questions on demand.
+Day 2 agents: correlation, prediction and advisor run in the pipeline; the advisor also answers questions on demand.
+The state keys and files of every agent are documented in agents/schema.py.
 """
 from __future__ import annotations
 
@@ -28,14 +29,15 @@ AGENTS = [
     ("validate", "Validation Agent: scores detections against labels, after detection only", False),
     ("incidents", "Incident Agent: severity 0-100, status, confidence and recommended action per anomaly", False),
     ("correlation", "Correlation Agent: links findings across services into incidents with a timeline and origin", False),
-    ("prediction", "Prediction Agent: failure risk per VM from its first events, with reasons; risk per service", False),
+    ("prediction", "Prediction Agent: failure risk per VM from its first events, forecasts per service, service risk", False),
+    ("advisor", "Advisor Agent: prioritised, evidence-backed recommended actions (and answers questions on demand)", False),
     ("log_report", "Log Analysis Agent: health verdict, service status, key findings, early warnings", False),
     ("verify", "Evidence Verification Agent: checks every generated statement against the facts", False),
 ]
 
 # files each run may write into data/processed (besides logs / windows / instance_features / summary)
 OUTPUT_FILES = ["patterns.json", "trends.json", "anomalies.json", "validation.json", "findings.json",
-                "correlation.json", "predictions.json",
+                "correlation.json", "predictions.json", "advisor.json",
                 "log_analysis_report.json", "log_analysis_report.md", "verification.json", "insights.md",
                 "trace.json"]
 
@@ -71,11 +73,15 @@ def _note(name: str, state: dict) -> str:
             return f"{s.get('findings', 0)} findings: {s.get('confirmed', 0)} confirmed, {s.get('benign', 0)} benign noise"
         if name == "correlation":
             s = state.get("correlation_summary", {})
-            return f"{s.get('incidents', 0)} incidents ({s.get('cross_service', 0)} across services)"
+            return (f"{s.get('incidents', 0)} incidents ({s.get('cross_service', 0)} across services), "
+                    f"{s.get('recurring_problems', 0)} recurring problems")
         if name == "prediction":
             s = state.get("prediction_summary", {})
             v = f", {s['failures_predicted_high']}/{s['labelled_failures']} failures predicted High" if s.get("labelled_failures") else ""
             return f"{s.get('high', 0)} high-risk, {s.get('medium', 0)} medium-risk entities{v}"
+        if name == "advisor":
+            s = state.get("advisor_summary", {})
+            return f"{s.get('recommendations', 0)} recommendations: {s.get('p1', 0)} act now, {s.get('p2', 0)} today, {s.get('p3', 0)} watch"
         if name == "log_report":
             return state.get("log_report_headline", "")
         if name == "verify":

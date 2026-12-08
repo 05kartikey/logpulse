@@ -10,7 +10,12 @@ How it works (labels are never used):
        - for a time-window finding: the warning / error lines of that service in the window
   3. The events are put in one timeline (time order). The earliest warning/error line is the ROOT-CAUSE CANDIDATE
      and its service the ORIGIN service; the chain of services shows how the problem travelled.
-  4. Each incident keeps the strongest finding's severity, status and recommended action.
+  4. Each incident keeps the strongest finding's severity, status and recommended action, its ERROR CODES
+     (HTTP 4xx/5xx, exception names, errno), the ORDER of its findings with the lag between them, and the order in
+     which each service first appears.
+  5. Incidents with the same SIGNATURE (root-cause event type, else error codes, else kind) are one RECURRING
+     PROBLEM, e.g. the same disk error on 7 different VMs.
+  correlate(episodes) does steps 1, 4 and 5 on plain episode dicts without logs (mock data, tests).
 
 Reads   logs.parquet, findings.json
 Writes  data/processed/correlation.json
@@ -19,6 +24,7 @@ Run alone:  python -m agents.correlation
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -31,18 +37,99 @@ GROUP_GAP_MIN = 10
 ACTIVE_MAX_MIN = 30
 TIMELINE_MAX = 40
 REQ_VMS: dict = {}
+# error codes: HTTP 4xx/5xx, exception / error class names, errno, codes after "validating token:"
+ERROR_CODE_RX = re.compile(r"status: ([45]\d\d)|\b([A-Z][A-Za-z]+(?:Error|Exception|Fault))\b|\b(Errno \d+)"
+                           r"|validating token: (\d{3})|\bcode[=: ]+(\d{3,})|exception\.([A-Z]\w+)")
 PROBLEM = {"WARNING", "WARN", "ERROR", "CRITICAL", "FATAL"}
 INFORMATIVE = r"error|fail|invalid|exception|refused|denied|timeout|unable|cannot|bad |could not"
 SEV = {"High": 3, "Medium": 2, "Low": 1}
 
 
-def group_findings(findings: list[dict]) -> list[list[dict]]:
+def error_codes(texts) -> list[str]:
+    out = set()
+    for t in texts:
+        for m in ERROR_CODE_RX.findall(str(t)):
+            out.update(x if not x.isdigit() else f"HTTP {x}" if len(x) == 3 else f"code {x}" for x in m if x)
+    return sorted(out)
+
+
+def normalize(ep: dict) -> dict:
+    """Accept a finding, an anomaly episode or a mock dict (id, service, start, end, severity, score, ...)."""
+    return {"id": ep.get("finding_id") or ep.get("id") or ep.get("episode_id"),
+            "service": str(ep.get("service", "")),
+            "window_start": ep.get("window_start") or ep.get("start"),
+            "window_end": ep.get("window_end") or ep.get("end") or ep.get("window_start") or ep.get("start"),
+            "severity": ep.get("severity", "Medium"),
+            "severity_score": ep.get("severity_score", ep.get("score", 0)),
+            "template": ep.get("template") or ep.get("category"),
+            "error_codes": list(ep.get("error_codes") or []),
+            "entity_id": ep.get("entity_id"), "evidence_log_ids": ep.get("evidence_log_ids", [])}
+
+
+def sequence(group: list[dict]) -> list[dict]:
+    """Findings of one incident in time order, with the lag to the previous one (the ordering / chain)."""
+    out, prev = [], None
+    for f in sorted(group, key=lambda f: pd.Timestamp(f["window_start"])):
+        t = pd.Timestamp(f["window_start"])
+        out.append({"id": f.get("finding_id") or f.get("id"), "service": f["service"], "start": str(t),
+                    "lag_s": None if prev is None else round((t - prev).total_seconds(), 1)})
+        prev = t
+    return out
+
+
+def signature(template: str | None, codes: list[str], fallback: str) -> str:
+    """What makes two incidents 'the same problem': the root-cause event type, else its error codes, else its kind."""
+    if template:
+        return "event: " + str(template)[:120]
+    if codes:
+        return "codes: " + ", ".join(codes)
+    return "kind: " + fallback
+
+
+def recurring(items: list[dict]) -> list[dict]:
+    """Incidents (or groups) that share a signature = one recurring problem."""
+    by: dict = {}
+    for it in items:
+        by.setdefault(it["signature"], []).append(it)
+    out = []
+    for sig, g in by.items():
+        if len(g) < 2:
+            continue
+        starts = sorted(pd.Timestamp(i["start"]) for i in g)
+        out.append({"signature": sig, "occurrences": len(g), "incidents": [i["incident_id"] for i in g],
+                    "first_seen": str(starts[0]), "last_seen": str(starts[-1]),
+                    "services": sorted({s for i in g for s in i["services"]}),
+                    "origin_services": sorted({i["origin_service"] for i in g if i.get("origin_service")}),
+                    "error_codes": sorted({c for i in g for c in i.get("error_codes", [])}),
+                    "worst_severity": max((i["severity"] for i in g), key=lambda x: SEV.get(x, 0))})
+    return sorted(out, key=lambda r: -r["occurrences"])
+
+
+def correlate(episodes: list[dict], gap_min: int = GROUP_GAP_MIN) -> dict:
+    """Log-free correlation of plain episode dicts (used by the tests and usable with mock data):
+    groups by time, orders each group, and finds recurring problems by template / error code."""
+    eps = [normalize(e) for e in episodes]
+    groups = group_findings(eps, gap_min)
+    incidents = []
+    for n, g in enumerate(groups, 1):
+        lead = max(g, key=lambda f: (SEV.get(f["severity"], 0), f["severity_score"]))
+        codes = sorted({c for f in g for c in f["error_codes"]})
+        incidents.append({"incident_id": f"INC-{n:02d}", "start": str(pd.Timestamp(g[0]["window_start"])),
+                          "members": [f["id"] for f in g], "services": sorted({f["service"] for f in g}),
+                          "sequence": sequence(g), "service_chain": list(dict.fromkeys(
+                              f["service"] for f in sorted(g, key=lambda f: pd.Timestamp(f["window_start"])))),
+                          "severity": lead["severity"], "error_codes": codes,
+                          "signature": signature(lead["template"], codes, lead["service"])})
+    return {"incidents": incidents, "recurring": recurring(incidents)}
+
+
+def group_findings(findings: list[dict], gap_min: int = GROUP_GAP_MIN) -> list[list[dict]]:
     fs = sorted(findings, key=lambda f: pd.Timestamp(f["window_start"]))
     groups, end = [], None
     for f in fs:
         s, e = pd.Timestamp(f["window_start"]), pd.Timestamp(f["window_end"])
         e = min(e, s + pd.Timedelta(minutes=ACTIVE_MAX_MIN))  # a long-lived VM must not swallow later findings
-        if groups and s <= end + pd.Timedelta(minutes=GROUP_GAP_MIN):
+        if groups and s <= end + pd.Timedelta(minutes=gap_min):
             groups[-1].append(f)
             end = max(end, e)
         else:
@@ -122,6 +209,10 @@ def run(state: dict | None = None) -> dict:
         chain = list(dict.fromkeys(ev["service"].astype(str))) if len(ev) else []
         lead = max(g, key=lambda f: (SEV.get(f["severity"], 0), f["severity_score"]))
         services = sorted({s for f in g for s in str(f["service"]).split(", ")} | set(chain))
+        codes = error_codes(prob["message"].tolist()) if len(prob) else []
+        sig = signature(str(root.template) if (root is not None and len(prob)) else None, codes, lead["category"])
+        first_by_service = (ev.groupby(ev["service"].astype(str))["timestamp"].min().sort_values()
+                            if len(ev) else pd.Series(dtype="datetime64[ns]"))
         incidents.append({
             "incident_id": f"INC-{n:02d}", "title": lead["title"],
             "start": str(min(pd.Timestamp(f["window_start"]) for f in g)),
@@ -137,12 +228,21 @@ def run(state: dict | None = None) -> dict:
                 "event": str(root.template)[:200], "message": str(root.message)[:300]},
             "severity": lead["severity"], "severity_score": lead["severity_score"], "status": lead["status"],
             "recommended_action": lead["recommended_action"], "cross_service": len(services) > 1,
+            "category": lead["category"], "error_codes": codes, "signature": sig, "sequence": sequence(g),
+            "service_order": [{"service": k, "first_seen": str(v)[:23]} for k, v in first_by_service.items()],
             "timeline": timeline(ev)})
     incidents.sort(key=lambda i: (-SEV.get(i["severity"], 0), -i["severity_score"]))
+    rec = recurring(incidents)
+    for r in rec:
+        r["label"] = r["signature"].split(": ", 1)[-1]
+        r["recommended_action"] = next(i["recommended_action"] for i in incidents if i["incident_id"] in r["incidents"])
     summary = {"incidents": len(incidents), "cross_service": sum(i["cross_service"] for i in incidents),
-               "findings_grouped": len(findings), "events_linked": sum(i["events_linked"] for i in incidents)}
-    OUT.write_text(json.dumps({"summary": summary, "rules": {"group_gap_minutes": GROUP_GAP_MIN},
-                               "incidents": incidents}, indent=2, default=str))
+               "findings_grouped": len(findings), "events_linked": sum(i["events_linked"] for i in incidents),
+               "recurring_problems": len(rec),
+               "error_codes": sorted({c for i in incidents for c in i["error_codes"]})}
+    OUT.write_text(json.dumps({"summary": summary, "rules": {"group_gap_minutes": GROUP_GAP_MIN,
+                                                             "active_max_minutes": ACTIVE_MAX_MIN},
+                               "recurring": rec, "incidents": incidents}, indent=2, default=str))
     state["correlation_path"] = str(OUT)
     state["correlation_summary"] = summary
     print(f"  {summary}")
