@@ -15,13 +15,15 @@ Try another dataset from the Loghub repo: `python -m agents.parser data/raw/logh
 ## Setup (once per laptop)
 
 ```bash
-cd ~/bosch-hack                     # unzip this project here
-source hack/bin/activate            # or: python3 -m venv hack && source hack/bin/activate
-pip install drain3 langgraph pandas pyarrow streamlit
+python -m venv .venv
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# macOS/Linux:        source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-## Get the data (about 58 MB)
+## Get the data
 
+**Option A – Full OpenStack benchmark (about 58 MB):**
 ```bash
 mkdir -p data/raw/openstack && cd data/raw/openstack
 curl -L -o OpenStack.tar.gz "https://zenodo.org/records/3227177/files/OpenStack.tar.gz?download=1"
@@ -31,18 +33,23 @@ cd ../../..
 Expected: `openstack_normal1.log`, `openstack_normal2.log`, `openstack_abnormal.log`, `anomaly_labels.txt`.
 If the files land in a subfolder, move the `.log` files and `anomaly_labels.txt` into `data/raw/openstack/`.
 
-Quick test on the small sample instead: `python -m agents.parser data/raw/loghub-repo/OpenStack/OpenStack_2k.log`
+**Option B – All 16 Loghub 2k datasets (OpenStack, BGL, HDFS, Spark, Hadoop, Zookeeper, etc.):**
+```bash
+git clone --depth 1 https://github.com/logpai/loghub.git data/raw/loghub-repo
+```
+Quick test on a 2k sample: `python -m agents.parser data/raw/loghub-repo/OpenStack/OpenStack_2k.log`
 
 ## Run
 
 ```bash
-python run_pipeline.py                 # all 9 Day 1 agents (LangGraph supervisor, fail-safe)
-python check_day1.py                   # runs the pipeline + 21 PASS/FAIL checks (incl. the mock tests)
-python tests/run_tests.py              # 11 tests of the Day 2 agents on mock fixtures (no pipeline run)
-python -m agents.advisor "why did VM 544fd51c fail?"   # ask the Advisor from the terminal
+python run_pipeline.py                 # all 12 agents (LangGraph supervisor, fail-safe)
+python check_day1.py                   # runs the pipeline + readiness checks (incl. mock tests)
+python check_day1.py data/raw/loghub-repo/OpenStack/OpenStack_2k.log   # 20 checks on 2k sample
+python tests/run_tests.py              # 22 unit/integration tests on mock fixtures (no pipeline run)
+python -m agents.advisor "What should I fix first?"   # ask the Advisor from the terminal
 python -m agents.schema                # the state / file contract of every agent
 python run_pipeline.py <file|folder>   # same agents on any other log
-streamlit run app.py                   # dashboard: pick any dataset in the sidebar
+streamlit run app.py                   # 12-tab dashboard: pick any dataset in the sidebar
 ```
 Each agent also runs alone, e.g. `python -m agents.parser`, `python -m agents.log_report`, `python -m agents.custom`.
 
@@ -58,10 +65,10 @@ Each agent also runs alone, e.g. `python -m agents.parser`, `python -m agents.lo
 | Pattern (`agents/patterns.py`) | P3 | `logs.parquet` | `patterns.json` (frequent, rare, new, bursting, new problem types) |
 | Trend (`agents/trends.py`) | P3 | `windows.parquet` | `trends.json` (steady rises, R² ≥ 0.7 – early warning) |
 | Incident (`agents/incidents.py`) | P4 | `anomalies.json`, `logs`, `trends.json`, `patterns.json` | `findings.json` (severity 0-100 + breakdown, status, confidence, benign noise, recommended action) |
-| Evidence Verification (`agents/verify.py`) | P5 | `findings.json`, LLM text | `verification.json` (every number / timestamp / quote / claim must come from the facts) |
-| Correlation (`agents/correlation.py`) | P1 | `findings.json`, `logs` | `correlation.json` (incidents across services, timeline, origin, root-cause candidate, error codes, finding order, recurring problems) |
-| Prediction (`agents/prediction.py`) | P2 | `logs`, `windows`, `findings`, `trends`, `patterns`, `correlation` | `predictions.json` (risk per VM from its first 12 events, forecasts per service and metric, early-warning windows, service risk) |
-| Advisor (`agents/advisor.py`) | P3 | `findings`, `correlation`, `predictions`, log report, validation | `advisor.json` (prioritised actions with why and evidence); `answer(question)` for the chat, LLM wording verified |
+| Evidence Verification (`agents/verify.py`) | P5 | `findings.json`, `advisor.json`, LLM text | `verification.json` (every number / timestamp / quote / claim must come from the facts) |
+| Correlation (`agents/correlation.py`) | P1 | `findings.json`, `logs` | `correlation.json` (cross-service incidents, pairwise scores, timelines, origin, root-cause candidate, recurring problems) |
+| Prediction (`agents/prediction.py`) | P2 | `logs`, `windows`, `findings`, `trends`, `patterns`, `correlation` | `predictions.json` (early-event VM risk, linear service forecasts, host resource saturation, pre-alert windows, service risk) |
+| Advisor (`agents/advisor.py`, `agents/actions.py`) | P3 | `findings`, `correlation`, `predictions`, log report, validation | `advisor.json` (P1/P2/P3 actions with human-approval safety flags, 4-part explanations, tool-calling & grounded Q&A) |
 | Log report (`agents/log_report.py`) | P5 | `logs`, `windows`, `summary.json`, `anomalies.json` | `log_analysis_report.json`, `.md` (health, service status, early warnings) |
 | Custom analysis (`agents/custom.py`) | P3 | `logs.parquet`, metric definitions in `data/custom_metrics.json` | `custom_anomalies.json` (also the Custom Analysis tab) |
 | Insights (`agents/insights.py`) | P5 | `anomalies.json`, `summary.json`, `validation.json` | `insights.md` (Groq → Gemini → offline) |
@@ -112,3 +119,15 @@ streamlit run app.py            # Agents, Log Analysis Agent, Anomalies, Inciden
   trained only on normal data when it exists, plus a robust rule for extremely slow operations
 - Every anomaly: plain-English reason, first warning time, evidence log lines
 - Validation uses labels only after detection (OpenStack: per-VM; BGL: per-line)
+
+## Milestone 3 – correlation, prediction & advisor
+
+```bash
+python run_pipeline.py data/raw/loghub-repo/OpenStack/OpenStack_2k.log
+python tests/run_tests.py
+streamlit run app.py            # adds Correlation, Prediction, Advisor tabs + Data contract status
+```
+- **Correlation (`agents/correlation.py`)**: groups findings within 10 minutes, links events across services via `request_id` and `instance_id`, computes pairwise correlation scores, extracts error codes, and detects recurring problems.
+- **Prediction (`agents/prediction.py`)**: scores entity failure risk from the first 12 events (Isolation Forest), fits 6-hour linear forecasts per service/metric, tracks host resource saturation and 2–3σ pre-alert windows, and computes 0–100 service risk scores.
+- **Advisor (`agents/advisor.py` + `agents/actions.py`)**: generates P1/P2/P3 recommendations separating observed, correlated, possible, and predicted facts, flags risky system changes for human approval, and answers natural-language questions (grounded rules or verified tool-calling LLM).
+- **Dashboard & Fixtures (`app.py`, `agents/runner.py`, `tests/fixtures/`)**: sidebar service/source filtering across Day 2 tabs, `Refresh results`, `Data contract status`, service-risk and origin-event charts, quick-ask Advisor buttons, and Day 2 mock fixtures (`episodes.json`, `advisor_facts.json`, `prediction_inputs.json`, `day2_outputs.json`).
