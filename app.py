@@ -94,6 +94,8 @@ trends = get_json(processed / "trends.json") or {}
 findings = get_json(processed / "findings.json") or {}
 trace = get_json(processed / "trace.json") or []
 verification = get_json(processed / "verification.json") or {}
+correlation = get_json(processed / "correlation.json") or {}
+predictions = get_json(processed / "predictions.json") or {}
 
 st.title("LogPulse – Predictive Incident Intelligence")
 st.caption(f"Showing: **{active['name']}** · works on any text/JSON log")
@@ -117,9 +119,9 @@ if L.empty:
     st.warning("No rows match the filters.")
     st.stop()
 
-tab_data, tab_agents, tab_over, tab_events, tab_agent, tab_anom, tab_inc, tab_custom, tab_ins = st.tabs(
-    ["Dataset", "Agents", "Overview", "Events", "Log Analysis Agent", "Anomalies", "Incidents", "Custom Analysis",
-     "Insights"])
+tab_data, tab_agents, tab_over, tab_events, tab_agent, tab_anom, tab_inc, tab_corr, tab_pred, tab_custom, tab_ins = st.tabs(
+    ["Dataset", "Agents", "Overview", "Events", "Log Analysis Agent", "Anomalies", "Incidents", "Correlation",
+     "Prediction", "Custom Analysis", "Insights"])
 
 
 def section_failed(name: str, e: Exception) -> None:
@@ -484,6 +486,80 @@ with tab_inc:
                         st.code(line, language=None)
     except Exception as e:
         section_failed("Incidents", e)
+
+# ------------------------------------------------------------------ Correlation: incidents across services
+with tab_corr:
+    try:
+        st.subheader("Correlation Agent – incidents across services")
+        st.caption("Findings that start close together are grouped into one incident. Request IDs and VM IDs link the "
+                   "events across nova-api → nova-compute into one timeline; the earliest warning/error line is the "
+                   "root-cause candidate and its service the origin.")
+        I = correlation.get("incidents", [])
+        if not I:
+            st.info("No correlation results yet – click Re-analyse in the sidebar.")
+        else:
+            sm = correlation.get("summary", {})
+            c = st.columns(3)
+            c[0].metric("Incidents", sm.get("incidents", len(I)))
+            c[1].metric("Spanning 2+ services", sm.get("cross_service", 0))
+            c[2].metric("Events linked", f"{sm.get('events_linked', 0):,}")
+            ID = pd.DataFrame(I)
+            ID["root cause candidate"] = ID["root_cause_candidate"].map(lambda r: (r or {}).get("event", ""))
+            ID["chain"] = ID["service_chain"].map(lambda x: " → ".join(x))
+            st.dataframe(ID[["incident_id", "severity", "status", "start", "origin_service", "chain", "requests_linked",
+                             "root cause candidate"]], width="stretch", hide_index=True)
+            for inc in I[:20]:
+                with st.expander(f"{inc['incident_id']} · {inc['severity']} · {inc['title']} · origin: {inc['origin_service']}"):
+                    rc = inc.get("root_cause_candidate") or {}
+                    st.markdown(f"**Service chain:** {' → '.join(inc['service_chain']) or '–'}  \n"
+                                f"**Root-cause candidate:** {rc.get('time', '')} · {rc.get('service', '')} · "
+                                f"{rc.get('level', '')} · {rc.get('message', '')[:200]}  \n"
+                                f"**Recommended action:** {inc['recommended_action']}")
+                    st.caption(f"Findings: {', '.join(inc['findings'])} · {inc['requests_linked']} requests and "
+                               f"{inc['events_linked']:,} events linked")
+                    if inc.get("timeline"):
+                        st.dataframe(pd.DataFrame(inc["timeline"])[["time", "service", "level", "link", "message"]],
+                                     width="stretch", hide_index=True)
+    except Exception as e:
+        section_failed("Correlation", e)
+
+# ------------------------------------------------------------------ Prediction: risk per VM and per service
+with tab_pred:
+    try:
+        st.subheader("Prediction Agent – which VMs are likely to fail, and why")
+        st.caption(predictions.get("method", "") + ". Only each VM's first events are used, so the risk is known "
+                   "before its lifecycle is over. Labels are used only to check the result.")
+        if not predictions:
+            st.info("No predictions yet – click Re-analyse in the sidebar.")
+        else:
+            v = predictions.get("validation") or {}
+            if v:
+                c = st.columns(4)
+                c[0].metric("Failures predicted High", f"{v['failures_predicted_high']} / {v['labelled_failures']}")
+                c[1].metric("Precision of High", f"{v['precision_high']:.0%}" if v.get("precision_high") is not None else "–")
+                c[2].metric("Median lead time", f"{v['median_lead_time_s']} s" if v.get("median_lead_time_s") is not None else "–")
+                c[3].metric("Failure ranks", ", ".join(map(str, v.get("failure_ranks", []))))
+                st.caption(f"Checked on {v['evaluated_on']}. {v.get('note', '')}")
+            st.markdown("#### Risk per service (next period)")
+            SR = pd.DataFrame(predictions.get("service_risk", []))
+            if len(SR):
+                SR["why"] = SR["why"].map(lambda w: "; ".join(w))
+                st.dataframe(SR[["service", "risk", "points", "why", "findings"]], width="stretch", hide_index=True)
+            E = pd.DataFrame(predictions.get("entities", []))
+            if len(E):
+                st.markdown("#### High and medium risk VMs")
+                cnt = predictions.get("counts", {})
+                st.caption(f"High {cnt.get('High', 0)} · Medium {cnt.get('Medium', 0)} · Low {cnt.get('Low', 0)} "
+                           "(High = above the 99th percentile of normal VMs, Medium = above the 95th)")
+                only_test = st.checkbox("Only VMs outside the training runs", value=True)
+                if only_test and "in_training" in E:
+                    E = E[~E["in_training"]]
+                st.dataframe(E[["entity_id", "risk", "risk_pct", "reason", "predicted_at", "lead_time_s",
+                                "early_events", "total_events"]].head(100), width="stretch", hide_index=True)
+            elif predictions.get("note"):
+                st.info(predictions["note"])
+    except Exception as e:
+        section_failed("Prediction", e)
 
 # ------------------------------------------------------------------ Custom Analysis: user-defined metrics
 with tab_custom:

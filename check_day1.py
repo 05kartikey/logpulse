@@ -1,4 +1,4 @@
-"""Day 1 readiness check: runs the pipeline and tests everything Day 2 depends on. Prints PASS / FAIL per item.
+"""Readiness check (Day 1 + Day 2 agents): runs the pipeline and tests everything Day 2 depends on. Prints PASS / FAIL per item.
 
     python check_day1.py              # run all agents on data/raw/openstack, then check
     python check_day1.py --no-run     # only check the outputs already in data/processed
@@ -100,6 +100,19 @@ def main() -> int:
           f"{len((p or {}).get('new_problem_types', []))} new problem types")
     t = j("trends.json")
     check("Trend Agent output", t is not None and "trends" in t, f"{len((t or {}).get('trends', []))} rising trends")
+    c = j("correlation.json") or {}
+    check("Correlation Agent: incidents with timeline and origin",
+          bool(c.get("incidents")) and all("timeline" in i for i in c["incidents"]),
+          f"{c.get('summary', {}).get('incidents', 0)} incidents, {c.get('summary', {}).get('cross_service', 0)} across services")
+    pr = j("predictions.json") or {}
+    check("Prediction Agent: risk per service" + (" and per VM" if openstack else ""),
+          bool(pr.get("service_risk")) and (bool(pr.get("entities")) or not openstack),
+          f"{pr.get('counts', {}).get('High', 0)} high-risk entities")
+    if openstack:
+        pv = pr.get("validation") or {}
+        check("Prediction: 4/4 failures predicted High from early events",
+              pv.get("failures_predicted_high") == 4 and pv.get("labelled_failures") == 4,
+              f"{pv.get('failures_predicted_high')}/{pv.get('labelled_failures')}, median lead {pv.get('median_lead_time_s')} s")
     r = j("log_analysis_report.json") or {}
     check("Log Analysis report", bool(r.get("headline")), r.get("headline", ""))
 
