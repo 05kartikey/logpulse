@@ -1,12 +1,14 @@
 """Advisor Agent: concrete recommended actions and clear "why" answers, grounded in evidence and verified.
 
-Two parts:
+Three parts:
   1. In the pipeline (run): a PRIORITISED ACTION LIST built only from the other agents' results:
        P1  recurring problems (Correlation Agent) and confirmed incidents (Incident Agent)
        P2  services predicted High risk (Prediction Agent) and High-severity findings
        P3  VMs whose early events predict a failure (Prediction Agent)
-     Every recommendation has: the action, concrete checks, WHY (facts with numbers and times), evidence log lines,
-     the ids it is based on, a confidence, and the result of the evidence check.
+     Every recommendation has: the action, concrete checks, the NEXT BEST ACTION (a direct fix), WHY (facts with
+     numbers and times), IMPACT (VMs, requests, services, error lines - measured), EXPECTED RECOVERY (median duration
+     of similar incidents in the data, else the playbook's typical time, labelled as an estimate), evidence log
+     lines, the ids it is based on, a confidence, and the result of the evidence check.
   2. On demand (answer): answers an engineer's question - "why did VM 544fd51c fail?", "what should I do about
      INC-05?", "which service is at risk?", "what keeps happening?", "how healthy is the system?".
        a. finds what the question is about (VM id, incident id, finding id, service name) and what is asked
@@ -16,6 +18,10 @@ Two parts:
        d. optionally asks the LLM (Groq, then Gemini) to word it more naturally - every sentence of the LLM answer
           is checked by the Evidence Verification Agent; failing sentences are removed, and if too little is left
           the grounded answer is used.
+  3. Agentic mode (agent_answer): the LLM itself decides which tools to call - get_overview, get_recommendations,
+     get_vm, get_incident, get_service, get_recurring, get_risk, get_metric - over several steps if needed (e.g. look
+     up a VM, then its incident). Its final answer is checked sentence by sentence against everything the tools
+     returned; if too much is unsupported, the grounded answer is used. Without a tool-capable LLM it falls back to 2.
 Labels are never used.
 
 Reads   findings.json, correlation.json, predictions.json, log_analysis_report.json, validation.json
@@ -53,6 +59,31 @@ def load_facts() -> dict:
             "report": _j("log_analysis_report.json") or {}, "validation": _j("validation.json") or {}}
 
 
+# ------------------------------------------------------------------ impact and expected recovery
+def expected_recovery(category: str | None, incidents: list[dict], findings: dict, typical: int | None) -> dict:
+    """Prefer the data: how long similar SERVICE-level incidents stayed abnormal before the metric was back to normal
+    (a VM incident's duration is its lifecycle, not a recovery time, so it is not used); else the playbook's
+    typical time, labelled as an estimate."""
+    durs = [i["impact"]["duration_s"] for i in incidents
+            if i.get("impact") and i.get("category") == category and not i.get("vms")
+            and 0 < i["impact"]["duration_s"] < 6 * 3600]
+    if len(durs) >= 2:
+        med = sorted(durs)[len(durs) // 2]
+        return {"minutes": round(med / 60, 1),
+                "basis": f"median time {len(durs)} similar service incidents in this data stayed abnormal"}
+    if typical:
+        return {"minutes": typical, "basis": "typical time from the playbook (estimate, not measured)"}
+    return {"minutes": None, "basis": "no estimate"}
+
+
+def _impact_text(imp: dict | None) -> str:
+    if not imp:
+        return ""
+    return (f"Impact: {imp['vms_affected']} VM(s), {imp['requests_affected']} request(s), services "
+            f"{', '.join(imp['services_affected']) or '–'}, {imp['error_lines']} error and {imp['warning_lines']} "
+            f"warning lines, lasted {imp['duration_s']} s.")
+
+
 # ------------------------------------------------------------------ 1. prioritised recommendations
 def recommendations(F: dict, limit: int = 12) -> list[dict]:
     recs: list[dict] = []
@@ -75,6 +106,12 @@ def recommendations(F: dict, limit: int = 12) -> list[dict]:
                     f"between {r['first_seen'][:19]} and {r['last_seen'][:19]}, starting in "
                     f"{', '.join(r.get('origin_services') or r['services'])}"
                     + (f", error codes {', '.join(r['error_codes'])}" if r.get("error_codes") else "") + "."),
+            "immediate_action": lead.get("immediate_action"),
+            "impact": {"incidents": len(incs), "vms_affected": sum(i.get("impact", {}).get("vms_affected", 0) for i in incs),
+                       "requests_affected": sum(i.get("impact", {}).get("requests_affected", 0) for i in incs),
+                       "error_lines": sum(i.get("impact", {}).get("error_lines", 0) for i in incs)},
+            "expected_recovery": expected_recovery(lead.get("category"), list(incidents.values()), findings,
+                                                   lead.get("typical_recovery_min")),
             "evidence": ev, "based_on": r["incidents"] + fids[:6], "confidence": max(
                 (findings[f]["confidence"] for f in fids if f in findings), default=0.5),
             "facts": {"recurring": r, "incidents": [{k: i.get(k) for k in ("incident_id", "start", "origin_service")}
@@ -90,6 +127,10 @@ def recommendations(F: dict, limit: int = 12) -> list[dict]:
                 why += f" Correlated as {inc['incident_id']}: {' -> '.join(inc['service_chain'])}, origin {inc['origin_service']}."
             recs.append({"priority": "P1" if f["status"] == "confirmed incident" else "P2",
                          "title": f["title"], "action": f["recommended_action"], "checks": f.get("checks", []),
+                         "immediate_action": f.get("immediate_action"),
+                         "impact": (inc or {}).get("impact"),
+                         "expected_recovery": expected_recovery(f.get("category"), list(incidents.values()), findings,
+                                                                f.get("typical_recovery_min")),
                          "why": why, "evidence": f.get("evidence", [])[:3],
                          "based_on": [f["finding_id"]] + ([inc["incident_id"]] if inc else []),
                          "confidence": f["confidence"], "facts": f.get("facts", {}) | (
@@ -102,6 +143,8 @@ def recommendations(F: dict, limit: int = 12) -> list[dict]:
                          "action": f"Prioritise {s['service']}: work through its open findings and watch the signals "
                                    f"listed under 'why' until they return to normal.",
                          "checks": s["why"], "why": f"Risk points {s['points']}/100: " + "; ".join(s["why"]) + ".",
+                         "immediate_action": None, "impact": None,
+                         "expected_recovery": {"minutes": None, "basis": "depends on the findings above"},
                          "evidence": [], "based_on": [s["service"]], "confidence": round(min(0.9, 0.4 + s["points"] / 200), 2),
                          "facts": s})
 
@@ -110,6 +153,9 @@ def recommendations(F: dict, limit: int = 12) -> list[dict]:
                      "action": "Inspect this VM now: compare its first events with a normal VM, check the hypervisor and "
                                "image download on its compute node, and be ready to rebuild it.",
                      "checks": ["vm_state / task_state of the VM", "load and disk I/O of its compute node"],
+                     "immediate_action": "Rebuild the VM or move it to another host before it fails.",
+                     "impact": {"vms_affected": 1}, "expected_recovery": {"minutes": 10, "basis":
+                                                                         "typical time from the playbook (estimate, not measured)"},
                      "why": (f"Predicted High risk ({e['risk_pct']}/100) at {e['predicted_at'][:19]} from its first "
                              f"{e['early_events']} events, {e['lead_time_s']} s before its last event: {e['reason']}."),
                      "evidence": [], "based_on": [e["entity_id"]], "confidence": round(min(0.9, 0.5 + e["risk_pct"] / 250), 2),
@@ -129,6 +175,19 @@ INTENTS = [("why", r"\bwhy\b|cause|root|reason|explain|what happened|fail"),
            ("risk", r"risk|predict|likely|will .*fail|next|forecast|at risk"),
            ("recurring", r"recurr|again|repeat|keeps|same problem|pattern"),
            ("health", r"health|status|overview|summary|how (is|are)|overall")]
+# a metric word anywhere ("why is CPU high?") adds the "metric" intent, see understand()
+
+
+# metric words in a question -> (resource metric in predictions.resources, words to match forecasts / findings)
+METRIC_WORDS = {
+    "cpu": (r"\bcpu|vcpu|processor", "vcpu_used_pct", ["vCPU"]),
+    "memory": (r"memory|\bram\b|\boom\b", "memory_used_pct", ["memory"]),
+    "disk": (r"\bdisk|storage|space", "disk_used_pct", ["disk"]),
+    "latency": (r"latency|response time|slow|p95", None, ["response time", "operation duration"]),
+    "errors": (r"\berror", None, ["error", "warning + error"]),
+    "warnings": (r"warning", None, ["warning"]),
+    "volume": (r"volume|traffic|load|requests", None, ["log volume"]),
+}
 
 
 def understand(q: str, F: dict) -> dict:
@@ -142,8 +201,36 @@ def understand(q: str, F: dict) -> dict:
     services = {s["service"] for s in F["predictions"].get("service_risk", [])} | \
                {s for f in F["findings"] for s in str(f["service"]).split(", ")}
     svc = [s for s in services if s.lower() in ql]
+    metrics = [m for m, (rx, _, _) in METRIC_WORDS.items() if re.search(rx, ql)]
+    if metrics and "health" in intents and len(intents) == 1:
+        intents = ["metric"]
+    elif metrics:
+        intents.append("metric")
     return {"intents": intents, "incidents": [f"INC-{int(n):02d}" for n in inc], "findings": [f"F-{int(n):02d}" for n in fid],
-            "vms": sorted(set(vm)), "services": sorted(svc)}
+            "vms": sorted(set(vm)), "services": sorted(svc), "metrics": metrics}
+
+
+def metric_facts(name: str, F: dict, service: str | None = None) -> dict:
+    """Everything the agents know about one metric: resource level, forecast, baseline, related findings."""
+    if name not in METRIC_WORDS:
+        return {"metric": name, "note": "unknown metric; try cpu, memory, disk, latency, errors, warnings or volume"}
+    _, res_key, words = METRIC_WORDS[name]
+    pr = F["predictions"]
+    out = {"metric": name}
+    if res_key:
+        out["resources"] = [r for r in pr.get("resources", []) if r.get("metric") == res_key
+                            and (not service or r.get("service") == service)]
+    out["forecasts"] = [f for f in pr.get("forecasts", []) if any(w.lower() in f.get("label", "").lower() for w in words)
+                        and (not service or f.get("service") == service)][:6]
+    out["findings"] = [{k: f.get(k) for k in ("finding_id", "title", "severity", "status", "window_start", "recommended_action")}
+                       for f in F["findings"] if any(w.lower() in (f.get("explanation", "") + " ".join(f.get("detectors", []))).lower()
+                                                     for w in words) and not f.get("is_benign_noise")][:4]
+    base = (F["report"].get("baseline") or {})
+    if name == "latency" and F.get("summary_baseline"):
+        out["normal_baseline"] = F["summary_baseline"]
+    if not out.get("resources") and not out["forecasts"] and not out["findings"]:
+        out["note"] = f"No {name} data or {name}-related finding in these logs."
+    return out
 
 
 def gather(scope: dict, F: dict) -> dict:
@@ -153,11 +240,13 @@ def gather(scope: dict, F: dict) -> dict:
         facts.setdefault("vms", []).append({
             "vm": vm,
             "finding": next(({k: f.get(k) for k in ("finding_id", "title", "severity", "severity_score", "status",
-                                                    "confidence", "explanation", "recommended_action", "checks", "evidence")}
+                                                    "confidence", "explanation", "recommended_action", "checks", "evidence",
+                                                    "immediate_action", "typical_recovery_min")}
                              for f in F["findings"] if f.get("entity_id") == vm), None),
             "prediction": next((e for e in F["predictions"].get("entities", []) if e["entity_id"] == vm), None),
             "incident": next(({k: i.get(k) for k in ("incident_id", "service_chain", "origin_service",
-                                                     "root_cause_candidate", "root_is_problem_line", "recommended_action")}
+                                                     "root_cause_candidate", "root_is_problem_line", "recommended_action",
+                                                     "impact")}
                               for i in incidents if vm in i.get("vms", [])), None)})
     for iid in scope["incidents"]:
         i = next((x for x in incidents if x["incident_id"] == iid), None)
@@ -174,7 +263,9 @@ def gather(scope: dict, F: dict) -> dict:
             "status": next((r for r in F["report"].get("services", []) if r["service"] == s), None),
             "top_findings": [{k: f.get(k) for k in ("finding_id", "title", "severity", "status", "recommended_action")}
                              for f in F["findings"] if s in str(f["service"]) and not f.get("is_benign_noise")][:3]})
-    if not any(scope[k] for k in ("vms", "incidents", "findings", "services")):
+    for m in scope.get("metrics", []):
+        facts.setdefault("metrics", []).append(metric_facts(m, F, scope["services"][0] if scope["services"] else None))
+    if not any(scope[k] for k in ("vms", "incidents", "findings", "services", "metrics")):
         if "risk" in scope["intents"]:
             facts["service_risk"] = F["predictions"].get("service_risk", [])
             facts["high_risk_vms"] = [e for e in F["predictions"].get("entities", []) if e["risk"] == "High"
@@ -182,7 +273,8 @@ def gather(scope: dict, F: dict) -> dict:
         if "recurring" in scope["intents"]:
             facts["recurring"] = F["correlation"].get("recurring", [])
         if "action" in scope["intents"] or "why" in scope["intents"]:
-            facts["recommendations"] = [{k: r[k] for k in ("id", "priority", "title", "action", "why")}
+            facts["recommendations"] = [{k: r.get(k) for k in ("id", "priority", "title", "action", "why",
+                                                               "immediate_action", "expected_recovery")}
                                         for r in recommendations(F, 5)]
         if "health" in scope["intents"] or not facts:
             facts["health"] = {k: F["report"].get(k) for k in ("health", "headline", "findings")}
@@ -212,6 +304,10 @@ def grounded_answer(scope: dict, facts: dict) -> str:
         act = (f or {}).get("recommended_action") or (i or {}).get("recommended_action")
         if act:
             out.append(f"- What to do: {act}")
+        if (f or {}).get("immediate_action"):
+            out.append(f"- Next best action: {f['immediate_action']}")
+        if (i or {}).get("impact"):
+            out.append(f"- {_impact_text(i['impact'])}")
         if f and f.get("checks"):
             out.append("- Check: " + "; ".join(f["checks"]))
         if not (f or p or i):
@@ -224,6 +320,16 @@ def grounded_answer(scope: dict, facts: dict) -> str:
                 f"{i['requests_linked']} requests and {i['events_linked']} events linked.",
                 f"- {rc_label} at {rc.get('time', '')[:19]} on {rc.get('service', '')}: {rc.get('message', '')[:200]}",
                 f"- What to do: {i['recommended_action']}"]
+        if i.get("immediate_action"):
+            out.append(f"- Next best action: {i['immediate_action']}"
+                       + (f" (typically about {i['typical_recovery_min']} min – playbook estimate)"
+                          if i.get("typical_recovery_min") else ""))
+        if i.get("impact"):
+            out.append(f"- {_impact_text(i['impact'])}")
+        ctx = i.get("context") or {}
+        if ctx.get("hosts"):
+            out.append(f"- Context: hosts {', '.join(ctx['hosts'])} ({ctx.get('hosts_basis', '')}); environment "
+                       f"{', '.join(ctx.get('environment', []))}; version {', '.join(ctx.get('version', []))}.")
     for f in facts.get("findings", []):
         out += [f"**{f['finding_id']} – {f['title']}**", f"- Why: {f['explanation']}",
                 f"- What to do: {f['recommended_action']}"]
@@ -233,6 +339,25 @@ def grounded_answer(scope: dict, facts: dict) -> str:
                    + (f" ({r.get('points')}/100) – " + "; ".join(r.get("why", [])) if r else "") + ".")
         for f in s["top_findings"]:
             out.append(f"- {f['finding_id']} {f['title']} ({f['severity']}, {f['status']}): {f['recommended_action']}")
+    for m in facts.get("metrics", []):
+        out.append(f"**{m['metric'].capitalize()}**")
+        for r in m.get("resources", []):
+            out.append(f"- {r['label']} on {r['host']} ({r['source']} run): {r['latest_pct']}% now, peak {r['peak_pct']}% – {r['status']}.")
+        for f in m.get("forecasts", []):
+            if f.get("status") in ("above threshold now", "will cross within horizon", "rising, not within horizon"):
+                eta = f" (about {f['eta_hours']} h)" if f.get("eta_hours") else ""
+                out.append(f"- {f['service']} {f['label']} ({f['source']} run): {f['current']} vs threshold {f['threshold']} – {f['status']}{eta}.")
+        for f in m.get("findings", []):
+            out.append(f"- Related finding {f['finding_id']} ({f['severity']}, {f['status']}) at {str(f['window_start'])[:19]}: "
+                       f"{f['title']}. {f['recommended_action']}")
+        if m.get("note"):
+            out.append(f"- {m['note']}")
+        bad_res = [r for r in m.get("resources", []) if r.get("status") != "ok"]
+        bad_fc = [f for f in m.get("forecasts", []) if f.get("status") in ("above threshold now", "will cross within horizon")]
+        if not m.get("note") and not bad_res and not bad_fc and not m.get("findings"):
+            out.append(f"- Conclusion: {m['metric']} is not high in these logs – it is within its normal range.")
+        elif bad_res or bad_fc:
+            out.append(f"- Conclusion: {m['metric']} is above its threshold in {len(bad_res) + len(bad_fc)} place(s) listed above.")
     for r in facts.get("service_risk", []):
         out.append(f"- **{r['service']}**: {r['risk']} risk ({r['points']}/100) – " + "; ".join(r["why"]) + ".")
     for e in facts.get("high_risk_vms", []):
@@ -241,7 +366,11 @@ def grounded_answer(scope: dict, facts: dict) -> str:
         out.append(f"- **{r['occurrences']}x** {r.get('label', r['signature'])[:120]} – incidents {', '.join(r['incidents'])}, "
                    f"{r['first_seen'][:19]} to {r['last_seen'][:19]}, origin {', '.join(r.get('origin_services') or r['services'])}.")
     for r in facts.get("recommendations", []):
-        out.append(f"- **{r['id']} ({r['priority']})** {r['title']}: {r['action']} Why: {r['why']}")
+        er = r.get("expected_recovery") or {}
+        out.append(f"- **{r['id']} ({r['priority']})** {r['title']}: {r['action']}"
+                   + (f" Next best action: {r['immediate_action']}" if r.get("immediate_action") else "")
+                   + f" Why: {r['why']}"
+                   + (f" Expected recovery: about {er['minutes']} min ({er['basis']})." if er.get("minutes") else ""))
     if facts.get("health"):
         h = facts["health"]
         out.append(f"**System health: {h.get('health')}** – {h.get('headline')}")
@@ -312,6 +441,146 @@ def answer(question: str, use_llm: bool = True, F: dict | None = None, llm=None)
     return result
 
 
+# ------------------------------------------------------------------ 3. agentic mode: the LLM chooses the tools
+def _tool_overview(F, **_):
+    return gather({"intents": ["health"], "incidents": [], "findings": [], "vms": [], "services": [], "metrics": []}, F)
+
+
+def _tool_recommendations(F, limit: int = 5, **_):
+    return {"recommendations": [{k: r.get(k) for k in ("id", "priority", "title", "action", "immediate_action", "why",
+                                                       "impact", "expected_recovery", "confidence")}
+                                for r in recommendations(F, int(limit or 5))]}
+
+
+def _tool_vm(F, vm_id: str = "", **_):
+    scope = understand(str(vm_id), F)
+    return gather({**scope, "intents": ["why"]}, F) if scope["vms"] else {"note": f"No VM matching '{vm_id}'."}
+
+
+def _tool_incident(F, incident_id: str = "", **_):
+    n = re.findall(r"\d+", str(incident_id))
+    iid = f"INC-{int(n[0]):02d}" if n else str(incident_id)
+    f = gather({"intents": ["why"], "incidents": [iid], "findings": [], "vms": [], "services": [], "metrics": []}, F)
+    return f or {"note": f"No incident {iid}."}
+
+
+def _tool_service(F, service: str = "", **_):
+    return gather({"intents": ["risk"], "incidents": [], "findings": [], "vms": [], "services": [str(service)], "metrics": []}, F)
+
+
+def _tool_recurring(F, **_):
+    return {"recurring": F["correlation"].get("recurring", [])}
+
+
+def _tool_risk(F, **_):
+    return {"service_risk": F["predictions"].get("service_risk", []),
+            "high_risk_vms": [e for e in F["predictions"].get("entities", []) if e["risk"] == "High"
+                              and not e.get("in_training")][:5],
+            "prediction_check": F["predictions"].get("validation")}
+
+
+def _tool_metric(F, metric: str = "", service: str = "", **_):
+    m = next((k for k, (rx, _, _) in METRIC_WORDS.items() if re.search(rx, str(metric).lower()) or k == str(metric).lower()),
+             str(metric).lower())
+    return metric_facts(m, F, service or None)
+
+
+TOOLS = {
+    "get_overview": (_tool_overview, "System health, headline, key findings and detection accuracy.", {}),
+    "get_recommendations": (_tool_recommendations, "Prioritised actions (P1 act now, P2 today, P3 watch) with why, "
+                            "next best action, impact and expected recovery.", {"limit": {"type": "integer"}}),
+    "get_vm": (_tool_vm, "Everything about one VM: finding, early-failure prediction, correlated incident, action.",
+               {"vm_id": {"type": "string", "description": "VM id or its first 6+ characters"}}),
+    "get_incident": (_tool_incident, "One correlated incident: service chain, origin, root-cause line, impact, context, "
+                     "action.", {"incident_id": {"type": "string", "description": "e.g. INC-05"}}),
+    "get_service": (_tool_service, "Status, predicted risk and top findings of one service.",
+                    {"service": {"type": "string", "description": "e.g. nova-compute"}}),
+    "get_recurring": (_tool_recurring, "Problems that keep happening (same root-cause event or error codes).", {}),
+    "get_risk": (_tool_risk, "Predicted risk per service and the VMs most likely to fail.", {}),
+    "get_metric": (_tool_metric, "One metric: resource use, forecast vs threshold, related findings.",
+                   {"metric": {"type": "string", "description": "cpu, memory, disk, latency, errors, warnings or volume"},
+                    "service": {"type": "string"}}),
+}
+TOOL_SPECS = [{"type": "function", "function": {
+    "name": n, "description": d, "parameters": {"type": "object", "properties": props,
+                                                "required": [k for k in props if k in ("vm_id", "incident_id", "service", "metric")
+                                                             and n != "get_metric" or k == "metric"]}}}
+    for n, (_, d, props) in TOOLS.items()]
+
+AGENT_SYSTEM = """You are LogPulse's SRE advisor. Use the tools to look up facts about the system before answering;
+call as many tools as you need (for example get_vm and then get_incident). Answer in at most 150 words, as Markdown
+bullets: what happened / why, and the concrete next action. Use ONLY facts returned by the tools; copy numbers, ids and
+timestamps exactly. If the tools do not answer the question, say so."""
+
+
+def _groq_client():
+    from dotenv import load_dotenv
+    load_dotenv(ROOT / ".env")
+    from groq import Groq
+    return Groq(api_key=os.environ["GROQ_API_KEY"])
+
+
+def agent_answer(question: str, F: dict | None = None, client=None, max_steps: int = 5) -> dict:
+    """Agentic answer: the LLM decides which tools to call (several steps if needed); the final text is checked
+    sentence by sentence against everything the tools returned. Falls back to answer() if no tool-capable LLM."""
+    F = F or load_facts()
+    try:
+        client = client or _groq_client()
+    except Exception as e:  # noqa: BLE001  no key / no package / offline
+        r = answer(question, F=F)
+        r["llm_errors"] = [f"agent mode unavailable: {type(e).__name__}: {str(e)[:100]}"] + r.get("llm_errors", [])
+        return r
+    from agents.insights import GROQ_MODEL
+    from agents.verify import filter_text
+
+    messages = [{"role": "system", "content": AGENT_SYSTEM}, {"role": "user", "content": question}]
+    facts: dict = {}
+    calls: list = []
+    text = None
+    try:
+        for _ in range(max_steps):
+            resp = client.chat.completions.create(model=GROQ_MODEL, messages=messages, tools=TOOL_SPECS,
+                                                  tool_choice="auto", temperature=0.1)
+            msg = resp.choices[0].message
+            tcs = getattr(msg, "tool_calls", None) or []
+            if not tcs:
+                text = msg.content
+                break
+            messages.append({"role": "assistant", "content": msg.content or "",
+                             "tool_calls": [{"id": t.id, "type": "function",
+                                             "function": {"name": t.function.name, "arguments": t.function.arguments or "{}"}}
+                                            for t in tcs]})
+            for t in tcs:
+                name = t.function.name
+                try:
+                    args = json.loads(t.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                fn = TOOLS.get(name, (None,))[0]
+                result = fn(F, **args) if fn else {"error": f"unknown tool {name}"}
+                facts[f"{name}({json.dumps(args, sort_keys=True)})"] = result
+                calls.append({"tool": name, "args": args, "returned": list(result.keys())[:6] if isinstance(result, dict) else []})
+                messages.append({"role": "tool", "tool_call_id": t.id, "content": json.dumps(result, default=str)[:7000]})
+    except Exception as e:  # noqa: BLE001  API error mid-way: fall back
+        r = answer(question, F=F)
+        r["llm_errors"] = [f"agent mode failed: {type(e).__name__}: {str(e)[:100]}"] + r.get("llm_errors", [])
+        r["tool_calls"] = calls
+        return r
+    if not text or not facts:
+        r = answer(question, use_llm=False, F=F)
+        r.update(engine="grounded (the agent called no tools)" if not facts else "grounded (the agent gave no answer)",
+                 tool_calls=calls)
+        return r
+    clean, removed = filter_text(text, facts)
+    kept = len(re.findall(r"[.!?](\s|$)", clean))
+    if removed and kept < max(1, len(removed)):
+        r = answer(question, use_llm=False, F=F)
+        r.update(engine="grounded (agent answer rejected by the evidence check)", removed=removed, tool_calls=calls)
+        return r
+    return {"question": question, "answer": clean, "engine": f"agent: LLM chose {len(calls)} tool call(s), verified",
+            "removed": removed, "tool_calls": calls, "facts": facts, "llm_errors": [], "scope": {}}
+
+
 # ------------------------------------------------------------------ pipeline node
 def run(state: dict | None = None) -> dict:
     state = dict(state or {})
@@ -332,8 +601,13 @@ def run(state: dict | None = None) -> dict:
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
-        r = answer(" ".join(sys.argv[1:]), use_llm=os.environ.get("ADVISOR_LLM", "on") != "off")
+        q = " ".join(sys.argv[1:])
+        mode = os.environ.get("ADVISOR_MODE", "agent")
+        r = agent_answer(q) if mode == "agent" and os.environ.get("ADVISOR_LLM", "on") != "off" else \
+            answer(q, use_llm=os.environ.get("ADVISOR_LLM", "on") != "off")
         print(f"[{r['engine']}]\n{r['answer']}")
+        for c in r.get("tool_calls", []):
+            print(f"  tool: {c['tool']}({c['args']})")
         if r["removed"]:
             print(f"\n(evidence check removed {len(r['removed'])} sentence(s))")
     else:

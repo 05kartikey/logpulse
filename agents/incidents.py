@@ -21,7 +21,8 @@ For every anomaly episode it builds a FACT SHEET containing only values the dete
                 detected anomaly      statistically unusual, not corroborated enough to call an incident
                 insufficient evidence no log lines could be attached
   confidence    0.3 + 0.1 per detector (max 3) + 0.2 if failure lines + 0.15 x severity/100 (max 0.95)
-  action        from the playbook below (OpenStack-aware, generic fallback), with concrete checks
+  action        from the playbook below (OpenStack-aware, generic fallback), with concrete checks, plus the
+                next best action (a direct fix: restart, clean up, scale, reset) and a typical recovery time
 The explanation is written only from the fact sheet, so the Evidence Verification Agent can check it.
 Labels are never used.
 
@@ -102,6 +103,29 @@ BY_KIND = {
 }
 DEFAULT = ("Anomaly", "Review the evidence lines and the metric change before deciding whether to escalate.",
            ["What changed in this window compared with normal?"])
+
+# Next best action (a direct fix to apply once the checks confirm the cause) and a TYPICAL recovery time in minutes.
+# These are playbook values, not measured: the Advisor prefers the durations of similar incidents in the data.
+IMMEDIATE = {
+    "Identity / token validation failure": ("Restart or fail over the identity service (Keystone), then retry the "
+                                            "failed requests.", 15),
+    "Disk / image cache problem": ("Free disk space on the compute node: remove unused base images with the image "
+                                   "cache cleanup, then restart nova-compute.", 30),
+    "Scheduling failure": ("Add capacity: bring a disabled compute host back or scale out with a new one.", 30),
+    "Connection / timeout problem": ("Restart the failing dependency or its connection pool, or fail over to a "
+                                     "replica.", 15),
+    "Stuck or very long VM lifecycle": ("Reset the VM's state and reboot it; rebuild it if it does not recover.", 10),
+    "Slow VM operation (spawn / delete)": ("Steer new VMs away from the slow host (disable it in the scheduler) "
+                                           "until its load drops.", 20),
+    "Errors during the VM lifecycle": ("Rebuild or recreate the VM.", 10),
+    "Unusual VM behaviour": ("Rebuild the VM if it keeps misbehaving.", 10),
+    "API latency increase": ("Scale out nova-api workers or restart nova-api; clear a backed-up message queue.", 10),
+    "API errors (5xx)": ("Restart the failing backend, then nova-api.", 15),
+    "Error spike": ("Restart the affected service if the errors keep rising after the top error is checked.", 10),
+    "Warning spike": ("No direct fix yet: watch whether errors follow.", None),
+    "Log volume change": ("Throttle the noisy client or restart the process stuck in a retry loop.", 10),
+    "Slow operations": ("Move load off the slow host.", 20),
+}
 
 
 def _load_json(name: str):
@@ -270,6 +294,8 @@ def run(state: dict | None = None) -> dict:
             "error_lines": n_err, "warning_lines": n_warn, "failure_lines": n_fail,
             "early_warning": early, "lead_time_s": lead if lead and lead > 0 else None,
             "explanation": expl, "recommended_action": action, "checks": checks,
+            "immediate_action": IMMEDIATE.get(category, (None, None))[0],
+            "typical_recovery_min": IMMEDIATE.get(category, (None, None))[1],
             "evidence": evidence[:5], "facts": facts, "wording_source": "deterministic"})
 
     order = {"confirmed incident": 0, "detected anomaly": 1, "insufficient evidence": 2}

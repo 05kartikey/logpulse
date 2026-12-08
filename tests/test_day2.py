@@ -115,3 +115,53 @@ def test_optional_agent_failure_does_not_stop_pipeline():
     finally:
         supervisor.AGENTS.pop()
         supervisor.write_trace = real_write
+
+
+# ---------------------------------------------------------------- Person 3: agentic Advisor (fake tool-calling LLM)
+class FakeToolLLM:
+    """Behaves like the Groq / OpenAI chat API with tool calling: replays a script of tool calls, then an answer."""
+
+    def __init__(self, script):
+        from types import SimpleNamespace as NS
+        self.NS, self.script, self.seen = NS, list(script), []
+        self.chat = NS(completions=NS(create=self._create))
+
+    def _create(self, **kw):
+        self.seen.append(kw)
+        step = self.script.pop(0)
+        NS = self.NS
+        if isinstance(step, list):  # tool calls
+            calls = [NS(id=f"c{i}", function=NS(name=n, arguments=json.dumps(a))) for i, (n, a) in enumerate(step)]
+            return NS(choices=[NS(message=NS(content="", tool_calls=calls))])
+        return NS(choices=[NS(message=NS(content=step, tool_calls=None))])
+
+
+def test_agent_chooses_tools_over_several_steps_and_answer_is_verified():
+    from agents.advisor import agent_answer
+    F = fixture("advisor_facts.json")
+    llm = FakeToolLLM([[("get_vm", {"vm_id": "abc12345"})], [("get_incident", {"incident_id": "INC-01"})],
+                       "- VM abc12345-0000 was predicted High risk (84/100) 29.5 s before its last event.\n"
+                       "- INC-01 started on nova-compute.\n- It affected 42 VMs.\n"
+                       "- Check the image cache disk and run the image cache cleanup."])
+    r = agent_answer("why did VM abc12345 fail?", F=F, client=llm)
+    assert [c["tool"] for c in r["tool_calls"]] == ["get_vm", "get_incident"]
+    assert r["engine"].startswith("agent") and "42" not in r["answer"] and "84/100" in r["answer"]
+    assert len(r["removed"]) == 1
+    assert llm.seen[0]["tools"] and llm.seen[0]["tool_choice"] == "auto"   # tools were offered to the LLM
+
+
+def test_agent_falls_back_when_the_answer_is_invented():
+    from agents.advisor import agent_answer
+    F = fixture("advisor_facts.json")
+    llm = FakeToolLLM([[("get_risk", {})], "- The database crashed at 2026-03-03 10:00.\n- 99 VMs were lost."])
+    r = agent_answer("which service is at risk?", F=F, client=llm)
+    assert r["engine"].startswith("grounded") and "99" not in r["answer"] and "nova-compute" in r["answer"]
+
+
+def test_metric_question_answers_from_resources():
+    from agents.advisor import answer
+    F = fixture("advisor_facts.json")
+    F["predictions"]["resources"] = [{"source": "normal", "host": "h1", "service": "nova-compute", "metric": "vcpu_used_pct",
+                                      "label": "vCPUs used (% of total)", "latest_pct": 6.2, "peak_pct": 6.2, "status": "ok"}]
+    r = answer("why is CPU high?", use_llm=False, F=F)
+    assert "metric" in r["scope"]["intents"] and "6.2%" in r["answer"] and "not high" in r["answer"]

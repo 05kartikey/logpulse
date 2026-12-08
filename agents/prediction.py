@@ -15,6 +15,8 @@ Service forecasts: for every service and metric (warning+error share, warning+er
 operation duration) a straight line is fitted to the last FORECAST_POINTS buckets; threshold = normal level + 3
 robust sigmas. It reports "above threshold now", "will cross within N hours" (within FORECAST_HORIZON_H), "rising"
 or "stable", with slope per hour and R².
+Resource saturation: memory / disk / vCPU use as % of capacity from the hosts' resource reports (OpenStack
+"Final resource view" lines), latest level and a forecast towards 85%; over 100% = overcommitted.
 Early-warning windows: minutes whose strongest signal is 2-3 sigma - unusual, but below the 3-sigma alert line.
 Service risk: for every service, the expected risk for the next period from its findings, confirmed incidents,
 rising trends, new problem types, forecasts, early-warning windows and recurring problems (Correlation Agent).
@@ -166,6 +168,51 @@ def service_forecasts(windows: pd.DataFrame) -> list[dict]:
     return sorted(out, key=lambda r: (order.get(r["status"], 9), r.get("eta_hours") or 1e9))
 
 
+# ------------------------------------------------------------------ resource saturation
+SATURATION_PCT = 85.0
+RESOURCE_RX = {  # (label, used pattern, total pattern) read from resource reports in the messages
+    "memory_used_pct": ("memory used (% of physical)", r"used_ram=(\d+(?:\.\d+)?)MB", r"phys_ram=(\d+(?:\.\d+)?)MB"),
+    "disk_used_pct": ("disk used (% of physical)", r"used_disk=(\d+(?:\.\d+)?)GB", r"phys_disk=(\d+(?:\.\d+)?)GB"),
+    "vcpu_used_pct": ("vCPUs used (% of total)", r"used_vcpus=(\d+(?:\.\d+)?)", r"total_vcpus=(\d+(?:\.\d+)?)"),
+}
+
+
+def resource_utilisation(logs: pd.DataFrame) -> tuple[list[dict], list[dict]]:
+    """Memory / disk / vCPU use as % of capacity from the hosts' resource reports, per run and host:
+    the latest level and a forecast towards SATURATION_PCT. Over 100% = overcommitted."""
+    from agents.trends import bucket_minutes
+
+    msg = logs["message"].astype(str)
+    rep = logs[msg.str.contains("used_ram=|used_disk=|used_vcpus=", regex=True)]
+    if rep.empty:
+        return [], []
+    host = rep["message"].astype(str).str.extract(r"name=([A-Za-z][\w.-]+)")[0].fillna("unknown host")
+    rep = rep.assign(_host=host)
+    latest, forecasts = [], []
+    for (src, h, svc), g in rep.groupby([rep["source"].astype(str), "_host", rep["service"].astype(str)]):
+        g = g.sort_values("timestamp")
+        minutes = bucket_minutes(g["timestamp"].max() - g["timestamp"].min())
+        for metric, (label, used_rx, total_rx) in RESOURCE_RX.items():
+            used = pd.to_numeric(g["message"].str.extract(used_rx)[0], errors="coerce")
+            total = pd.to_numeric(g["message"].str.extract(total_rx)[0], errors="coerce")
+            pct = (used / total.where(total > 0) * 100).dropna()
+            if pct.empty:
+                continue
+            series = pd.Series(pct.values, index=g.loc[pct.index, "timestamp"]).resample(f"{minutes}min").max().dropna()
+            now = float(series.iloc[-1])
+            latest.append({"source": src, "host": h, "service": svc, "metric": metric, "label": label,
+                           "latest_pct": round(now, 1), "peak_pct": round(float(series.max()), 1),
+                           "status": "over capacity (overcommitted)" if now > 100 else
+                                     "saturated" if now >= SATURATION_PCT else "ok",
+                           "reports": int(len(pct)), "last_report": str(g["timestamp"].iloc[-1])[:19]})
+            fc = forecast_series(series, SATURATION_PCT, minutes) if len(series) >= 6 else {
+                "current": round(now, 2), "threshold": SATURATION_PCT, "status": "above threshold now"
+                if now >= SATURATION_PCT else "not enough data", "eta_hours": None, "slope_per_hour": None, "r2": None}
+            forecasts.append({"source": src, "service": svc, "metric": metric, "label": f"{label} on {h}",
+                              "bucket_minutes": minutes, "normal": round(float(series.median()), 2), **fc})
+    return latest, forecasts
+
+
 def pre_alert_windows(windows: pd.DataFrame) -> dict:
     """Per service: windows whose strongest signal is between 2 and 3 sigma (early warning, not yet an alert),
     in total and in the last hour of each run."""
@@ -241,13 +288,21 @@ def run(state: dict | None = None) -> dict:
         forecasts, pre_alerts = service_forecasts(w), pre_alert_windows(w)
     except FileNotFoundError:
         pass
+    resources, res_fc = [], []
+    try:
+        resources, res_fc = resource_utilisation(logs)
+    except Exception as e:  # resource reports are optional
+        resources = [{"error": f"{type(e).__name__}: {e}"}]
+    order = {"above threshold now": 0, "will cross within horizon": 1, "rising, not within horizon": 2}
+    forecasts = sorted(res_fc + forecasts, key=lambda r: (order.get(r["status"], 9), r.get("eta_hours") or 1e9))
     rec = (_load_json("correlation.json") or {}).get("recurring", [])
     out = {"method": f"Isolation Forest on each entity's first {EARLY_EVENTS} events, trained on normal runs",
            "early_events": EARLY_EVENTS, "entities": [],
            "service_risk": service_risk(logs, findings, trends, problems, forecasts, pre_alerts, rec),
-           "forecasts": forecasts[:60], "pre_alert_windows": pre_alerts,
+           "forecasts": forecasts[:60], "pre_alert_windows": pre_alerts, "resources": resources,
            "forecast_rules": {"points": FORECAST_POINTS, "horizon_h": FORECAST_HORIZON_H,
-                              "threshold": "normal (median) + 3 robust sigmas (MAD)", "pre_alert_z": PRE_ALERT_Z}}
+                              "threshold": "normal (median) + 3 robust sigmas (MAD); resources: 85% of capacity",
+                              "pre_alert_z": PRE_ALERT_Z}}
 
     f = early_features(logs) if "instance_id" in logs and logs["instance_id"].notna().any() else pd.DataFrame()
     if len(f) >= 20:

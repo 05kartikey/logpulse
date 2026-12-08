@@ -475,6 +475,10 @@ with tab_inc:
                 with st.expander(head):
                     st.write(f["explanation"])
                     st.markdown(f"**Recommended action:** {f['recommended_action']}")
+                    if f.get("immediate_action"):
+                        st.markdown(f"**Next best action:** {f['immediate_action']}"
+                                    + (f" (typically ~{f['typical_recovery_min']} min, playbook estimate)"
+                                       if f.get("typical_recovery_min") else ""))
                     if f.get("checks"):
                         st.markdown("**Check:** " + " · ".join(f["checks"]))
                     left, right = st.columns(2)
@@ -504,6 +508,10 @@ with tab_corr:
             c[0].metric("Incidents", sm.get("incidents", len(I)))
             c[1].metric("Spanning 2+ services", sm.get("cross_service", 0))
             c[2].metric("Events linked", f"{sm.get('events_linked', 0):,}")
+            deps = (correlation.get("summary") or {}).get("observed_dependencies") or []
+            if deps:
+                st.caption("Calls between services seen in the data (request IDs): " +
+                           " · ".join(f"{d['from']} → {d['to']} ({d['requests']:,} requests)" for d in deps))
             if correlation.get("recurring"):
                 st.markdown("#### Recurring problems (same root-cause event type or error codes)")
                 R = pd.DataFrame(correlation["recurring"])
@@ -530,6 +538,21 @@ with tab_corr:
                     st.caption(f"Findings: {', '.join(inc['findings'])} · {inc['requests_linked']} requests and "
                                f"{inc['events_linked']:,} events linked"
                                + (f" · error codes: {', '.join(inc['error_codes'])}" if inc.get("error_codes") else ""))
+                    imp, ctx = inc.get("impact") or {}, inc.get("context") or {}
+                    if imp:
+                        st.markdown(f"**Impact:** {imp.get('vms_affected', 0)} VM(s) · {imp.get('requests_affected', 0)} "
+                                    f"request(s) · {imp.get('error_lines', 0)} error / {imp.get('warning_lines', 0)} "
+                                    f"warning lines · lasted {imp.get('duration_s', 0)} s")
+                    if inc.get("immediate_action"):
+                        st.markdown(f"**Next best action:** {inc['immediate_action']}"
+                                    + (f" (typically ~{inc['typical_recovery_min']} min, playbook estimate)"
+                                       if inc.get("typical_recovery_min") else ""))
+                    if ctx:
+                        roles = "; ".join(f"{k}: {v['role']} – depends on {', '.join(v['depends_on']) or 'unknown'}"
+                                          for k, v in (ctx.get("services") or {}).items())
+                        st.caption(f"Context · hosts: {', '.join(ctx.get('hosts', []))} ({ctx.get('hosts_basis', '')}) · "
+                                   f"environment: {', '.join(ctx.get('environment', []))} · version: "
+                                   f"{', '.join(ctx.get('version', []))} · {roles}")
                     if inc.get("sequence") and len(inc["sequence"]) > 1:
                         st.caption("Order: " + " → ".join(f"{x['id']} ({x['service']}"
                                                           + (f", +{x['lag_s']:.0f} s" if x.get('lag_s') else "") + ")"
@@ -562,6 +585,12 @@ with tab_pred:
             if len(SR):
                 SR["why"] = SR["why"].map(lambda w: "; ".join(w))
                 st.dataframe(SR[["service", "risk", "points", "why", "findings"]], width="stretch", hide_index=True)
+            RS = pd.DataFrame([r for r in predictions.get("resources", []) if "metric" in r])
+            if len(RS):
+                st.markdown("#### Resource saturation (from the hosts' resource reports)")
+                st.dataframe(RS[["host", "source", "label", "latest_pct", "peak_pct", "status", "reports", "last_report"]],
+                             width="stretch", hide_index=True)
+                st.caption("Saturated = 85% or more of capacity; over 100% = overcommitted.")
             FC = pd.DataFrame(predictions.get("forecasts", []))
             if len(FC):
                 st.markdown("#### Forecast per service and metric")
@@ -615,7 +644,16 @@ with tab_adv:
                 icon = {"P1": "🔴", "P2": "🟠", "P3": "🟡"}.get(r["priority"], "⚪")
                 with st.expander(f"{icon} {r['id']} · {r['priority']} ({r['urgency']}) · {r['title']}"):
                     st.markdown(f"**Do:** {r['action']}")
+                    if r.get("immediate_action"):
+                        st.markdown(f"**Next best action:** {r['immediate_action']}")
                     st.markdown(f"**Why:** {r['why']}")
+                    imp, er = r.get("impact") or {}, r.get("expected_recovery") or {}
+                    if imp:
+                        st.markdown("**Impact:** " + " · ".join(f"{k.replace('_', ' ')}: "
+                                                                 f"{', '.join(v) if isinstance(v, list) else v}"
+                                                                 for k, v in imp.items()))
+                    if er.get("minutes"):
+                        st.markdown(f"**Expected recovery:** about {er['minutes']} min ({er['basis']})")
                     if r.get("checks"):
                         st.markdown("**Check:** " + " · ".join(map(str, r["checks"])))
                     st.caption(f"Confidence {r['confidence']} · based on {', '.join(map(str, r['based_on']))}")
@@ -625,18 +663,27 @@ with tab_adv:
         st.caption("Examples: why did VM 544fd51c fail? · what should I do about INC-05? · which service is at risk? · "
                    "what keeps happening? · what should I fix first?")
         q = st.text_input("Question", key="advisor_q", placeholder="why did VM 544fd51c fail?")
-        use_llm = st.checkbox("Let the LLM word the answer (Groq → Gemini, verified)", value=True)
+        modes = ["Agent – the LLM chooses which tools to call (Groq)", "Single answer – LLM words the facts",
+                 "Facts only – no LLM"]
+        mode = st.radio("Mode", modes, index=0, horizontal=True)
+        st.caption("More examples: why is CPU high? · is disk full on nova-compute? · why is latency high?")
         if st.button("Ask", type="primary") and q.strip():
             from agents import advisor
-            with st.spinner("Collecting the facts ..."):
-                res = advisor.answer(q, use_llm=use_llm)
+            with st.spinner("The Advisor is looking up the facts ..."):
+                if mode == modes[0]:
+                    res = advisor.agent_answer(q)
+                else:
+                    res = advisor.answer(q, use_llm=mode == modes[1])
             st.caption(f"Answered by: {res['engine']}")
+            if res.get("tool_calls"):
+                st.caption("Tools the agent chose: " + " → ".join(
+                    f"{c['tool']}({', '.join(f'{k}={v}' for k, v in c['args'].items())})" for c in res["tool_calls"]))
             st.markdown(res["answer"])
             if res.get("removed"):
                 with st.expander(f"Evidence check removed {len(res['removed'])} sentence(s)"):
                     for x in res["removed"]:
                         st.markdown(f"- ~~{x['sentence']}~~ – {'; '.join(x['problems'])}")
-            if res.get("llm_errors") and res["engine"].startswith("grounded"):
+            if res.get("llm_errors") and not res["engine"].startswith("agent"):
                 st.caption("LLM not used: " + " | ".join(res["llm_errors"]))
             with st.expander("Facts used for this answer"):
                 st.json(res["facts"], expanded=False)

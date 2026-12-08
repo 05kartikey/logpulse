@@ -15,6 +15,10 @@ How it works (labels are never used):
      which each service first appears.
   5. Incidents with the same SIGNATURE (root-cause event type, else error codes, else kind) are one RECURRING
      PROBLEM, e.g. the same disk error on 7 different VMs.
+  6. ENRICHMENT: each incident gets its context - the role of every service involved and what it depends on
+     (known roles for OpenStack services), the calls actually observed between services (learned from request
+     IDs), the hosts (named in its lines, else from the same service's resource reports), IP addresses, and
+     environment / version when the logs carry them ("not in logs" otherwise - never guessed).
   correlate(episodes) does steps 1, 4 and 5 on plain episode dicts without logs (mock data, tests).
 
 Reads   logs.parquet, findings.json
@@ -43,6 +47,81 @@ ERROR_CODE_RX = re.compile(r"status: ([45]\d\d)|\b([A-Z][A-Za-z]+(?:Error|Except
 PROBLEM = {"WARNING", "WARN", "ERROR", "CRITICAL", "FATAL"}
 INFORMATIVE = r"error|fail|invalid|exception|refused|denied|timeout|unable|cannot|bad |could not"
 SEV = {"High": 3, "Medium": 2, "Low": 1}
+
+
+# What each known service does and what it depends on (OpenStack); other services get the data-driven view only.
+SERVICE_ROLES = {
+    "nova-api": ("REST API: receives user requests (create, list, delete VMs)",
+                 ["keystone (identity / tokens)", "nova-scheduler", "nova-conductor", "database", "message queue"]),
+    "nova-scheduler": ("chooses the compute host for each new VM", ["database", "message queue"]),
+    "nova-compute": ("runs the VMs on its host through the hypervisor",
+                     ["hypervisor (libvirt / QEMU)", "image service (glance) and local image cache",
+                      "network (neutron)", "message queue"]),
+    "nova-conductor": ("database access for the compute nodes", ["database", "message queue"]),
+    "keystone": ("identity: users and tokens", ["database"]),
+    "glance": ("image service: VM disk images", ["image store", "database"]),
+    "neutron": ("networking for the VMs", ["database", "message queue"]),
+}
+HOST_RX = re.compile(r"\bname=([A-Za-z][\w.-]+)|\bhost[=: ]+([A-Za-z][\w.-]+)")
+IP_RX = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def observed_dependencies(logs: pd.DataFrame) -> list[dict]:
+    """Which service hands a request to which, learned from request IDs (first appearance order per request)."""
+    r = logs.dropna(subset=["request_id"])
+    if r.empty:
+        return []
+    first = r.groupby(["request_id", r["service"].astype(str)])["timestamp"].min().reset_index()
+    first = first.sort_values(["request_id", "timestamp"])
+    first["next"] = first.groupby("request_id")["service"].shift(-1)
+    edges = first.dropna(subset=["next"]).groupby(["service", "next"]).size().reset_index(name="requests")
+    return [{"from": a, "to": b, "requests": int(n)} for a, b, n in edges.sort_values("requests", ascending=False).itertuples(index=False)]
+
+
+def known_hosts(logs: pd.DataFrame) -> dict:
+    """Hosts named in resource reports, per (source, service)."""
+    m = logs["message"].astype(str).str.extract(HOST_RX)
+    h = m[0].fillna(m[1])
+    x = logs.assign(_host=h).dropna(subset=["_host"])
+    return {(str(s), str(v)): sorted(g["_host"].unique().tolist())[:5]
+            for (s, v), g in x.groupby([x["source"].astype(str), x["service"].astype(str)])}
+
+
+def enrich(ev: pd.DataFrame, services: list[str], logs: pd.DataFrame, hosts_by: dict, deps: list[dict]) -> dict:
+    """Context of one incident: role and dependencies of each service, hosts, IPs, environment, version."""
+    msgs = ev["message"].astype(str) if len(ev) else pd.Series(dtype=str)
+    found = msgs.str.extract(HOST_RX) if len(msgs) else pd.DataFrame()
+    hosts = sorted(set(found[0].dropna()) | set(found[1].dropna())) if len(found) else []
+    basis = "named in the incident's log lines"
+    if not hosts and len(ev):
+        srcs = set(ev["source"].astype(str))
+        hosts = sorted({h for (src, svc), hs in hosts_by.items() if src in srcs and svc in services for h in hs})
+        basis = "from the resource reports of the same service and run" if hosts else "not in logs"
+    ips = sorted(set(IP_RX.findall(" ".join(msgs.head(200))))) if len(msgs) else []
+    ctx = {"services": {}, "hosts": hosts or ["not in logs"], "hosts_basis": basis, "ips": ips[:5]}
+    for svc in services:
+        role, deps_known = SERVICE_ROLES.get(svc, ("not described for this system", []))
+        ctx["services"][svc] = {"role": role, "depends_on": deps_known,
+                                "observed_calls": [f"{d['from']} -> {d['to']}" for d in deps
+                                                   if svc in (d["from"], d["to"])][:3]}
+    for key, cols in (("environment", ["env", "environment"]), ("version", ["version", "app_version"])):
+        col = next((c for c in cols if c in logs.columns), None)
+        vals = sorted(ev[col].dropna().astype(str).unique().tolist())[:3] if (col and len(ev)) else []
+        ctx[key] = vals or ["not in logs"]
+    return ctx
+
+
+def impact(group: list[dict], ev: pd.DataFrame) -> dict:
+    """What the incident touched, measured from the data."""
+    s = min(pd.Timestamp(f["window_start"]) for f in group)
+    e = max(pd.Timestamp(f["window_end"]) for f in group)
+    lv = ev["level"].astype(str).str.upper() if len(ev) else pd.Series(dtype=str)
+    return {"vms_affected": int(ev["instance_id"].nunique()) if len(ev) else 0,
+            "requests_affected": int(ev["request_id"].nunique()) if len(ev) else 0,
+            "services_affected": sorted(set(ev["service"].astype(str))) if len(ev) else [],
+            "duration_s": round((e - s).total_seconds(), 1),
+            "error_lines": int(lv.isin(["ERROR", "CRITICAL", "FATAL"]).sum()),
+            "warning_lines": int(lv.isin(["WARNING", "WARN"]).sum())}
 
 
 def error_codes(texts) -> list[str]:
@@ -193,6 +272,8 @@ def run(state: dict | None = None) -> dict:
 
     global REQ_VMS
     REQ_VMS = logs.dropna(subset=["request_id"]).groupby("request_id")["instance_id"].nunique().to_dict()
+    deps = observed_dependencies(logs)
+    hosts_by = known_hosts(logs)
     incidents = []
     for n, g in enumerate(group_findings(findings), 1):
         ev = related_events(g, logs)
@@ -229,7 +310,10 @@ def run(state: dict | None = None) -> dict:
             "severity": lead["severity"], "severity_score": lead["severity_score"], "status": lead["status"],
             "recommended_action": lead["recommended_action"], "cross_service": len(services) > 1,
             "category": lead["category"], "error_codes": codes, "signature": sig, "sequence": sequence(g),
+            "immediate_action": lead.get("immediate_action"), "typical_recovery_min": lead.get("typical_recovery_min"),
             "service_order": [{"service": k, "first_seen": str(v)[:23]} for k, v in first_by_service.items()],
+            "context": enrich(ev, services, logs, hosts_by, deps),
+            "impact": impact(g, ev),
             "timeline": timeline(ev)})
     incidents.sort(key=lambda i: (-SEV.get(i["severity"], 0), -i["severity_score"]))
     rec = recurring(incidents)
@@ -239,7 +323,8 @@ def run(state: dict | None = None) -> dict:
     summary = {"incidents": len(incidents), "cross_service": sum(i["cross_service"] for i in incidents),
                "findings_grouped": len(findings), "events_linked": sum(i["events_linked"] for i in incidents),
                "recurring_problems": len(rec),
-               "error_codes": sorted({c for i in incidents for c in i["error_codes"]})}
+               "error_codes": sorted({c for i in incidents for c in i["error_codes"]}),
+               "observed_dependencies": deps[:10]}
     OUT.write_text(json.dumps({"summary": summary, "rules": {"group_gap_minutes": GROUP_GAP_MIN,
                                                              "active_max_minutes": ACTIVE_MAX_MIN},
                                "recurring": rec, "incidents": incidents}, indent=2, default=str))

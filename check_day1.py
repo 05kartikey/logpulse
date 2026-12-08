@@ -113,6 +113,13 @@ def main() -> int:
         check("Prediction: 4/4 failures predicted High from early events",
               pv.get("failures_predicted_high") == 4 and pv.get("labelled_failures") == 4,
               f"{pv.get('failures_predicted_high')}/{pv.get('labelled_failures')}, median lead {pv.get('median_lead_time_s')} s")
+    if openstack:
+        rs = [r for r in pr.get("resources", []) if "metric" in r]
+        check("Prediction: resource saturation from host reports", bool(rs),
+              ", ".join(f"{r['metric']} {r['latest_pct']}%" for r in rs[:3]))
+        inc0 = (c.get("incidents") or [{}])[0]
+        check("Correlation: incidents enriched with context and impact", bool(inc0.get("context") and inc0.get("impact")),
+              f"hosts {', '.join((inc0.get('context') or {}).get('hosts', [])[:1])}")
     ad = j("advisor.json") or {}
     recs = ad.get("recommendations", [])
     check("Advisor Agent: prioritised recommendations with action and why",
@@ -122,6 +129,10 @@ def main() -> int:
         from agents.advisor import answer
         res = answer("what should I fix first?", use_llm=False)
         check("Advisor answers a question from the facts", len(res["answer"]) > 20, res["engine"])
+        res = answer("why is CPU high?", use_llm=False)
+        check("Advisor answers a metric question", "metric" in res["scope"]["intents"], res["answer"][:60])
+        check("Recommendations have next best action, impact and expected recovery",
+              all("expected_recovery" in r for r in recs) and any(r.get("immediate_action") for r in recs))
     except Exception as e:
         check("Advisor answers a question", False, str(e))
     try:
