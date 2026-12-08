@@ -521,8 +521,10 @@ with tab_corr:
             for inc in I[:20]:
                 with st.expander(f"{inc['incident_id']} · {inc['severity']} · {inc['title']} · origin: {inc['origin_service']}"):
                     rc = inc.get("root_cause_candidate") or {}
+                    rc_label = "Root-cause candidate" if inc.get("root_is_problem_line", True) else \
+                        "First related event (no warning/error line)"
                     st.markdown(f"**Service chain:** {' → '.join(inc['service_chain']) or '–'}  \n"
-                                f"**Root-cause candidate:** {rc.get('time', '')} · {rc.get('service', '')} · "
+                                f"**{rc_label}:** {rc.get('time', '')} · {rc.get('service', '')} · "
                                 f"{rc.get('level', '')} · {rc.get('message', '')[:200]}  \n"
                                 f"**Recommended action:** {inc['recommended_action']}")
                     st.caption(f"Findings: {', '.join(inc['findings'])} · {inc['requests_linked']} requests and "

@@ -106,9 +106,12 @@ def test_every_agent_in_supervisor_has_a_contract():
 def test_optional_agent_failure_does_not_stop_pipeline():
     from agents import supervisor
     supervisor.AGENTS.append(("does_not_exist", "test", False))
+    real_write = supervisor.write_trace
+    supervisor.write_trace = lambda trace: None   # never overwrite the real data/processed/trace.json
     try:
         trace = []
         state = supervisor.run_agent("does_not_exist", {"x": 1}, trace)
         assert state == {"x": 1} and trace[0]["status"] == "failed"
     finally:
         supervisor.AGENTS.pop()
+        supervisor.write_trace = real_write

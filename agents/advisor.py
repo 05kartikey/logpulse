@@ -157,7 +157,7 @@ def gather(scope: dict, F: dict) -> dict:
                              for f in F["findings"] if f.get("entity_id") == vm), None),
             "prediction": next((e for e in F["predictions"].get("entities", []) if e["entity_id"] == vm), None),
             "incident": next(({k: i.get(k) for k in ("incident_id", "service_chain", "origin_service",
-                                                     "root_cause_candidate", "recommended_action")}
+                                                     "root_cause_candidate", "root_is_problem_line", "recommended_action")}
                               for i in incidents if vm in i.get("vms", [])), None)})
     for iid in scope["incidents"]:
         i = next((x for x in incidents if x["incident_id"] == iid), None)
@@ -206,8 +206,9 @@ def grounded_answer(scope: dict, facts: dict) -> str:
                        f"{p['predicted_at'][:19]}, {p['lead_time_s']} s before its last event – {p['reason']}.")
         if i:
             rc = i.get("root_cause_candidate") or {}
+            first = "first problem line" if i.get("root_is_problem_line") else "first related event (no warning or error line)"
             out.append(f"- Correlated as {i['incident_id']}: {' -> '.join(i['service_chain'])}; origin {i['origin_service']}"
-                       + (f"; first problem line at {rc.get('time', '')[:19]}: {rc.get('message', '')[:160]}" if rc else "") + ".")
+                       + (f"; {first} at {rc.get('time', '')[:19]}: {rc.get('message', '')[:160]}" if rc else "") + ".")
         act = (f or {}).get("recommended_action") or (i or {}).get("recommended_action")
         if act:
             out.append(f"- What to do: {act}")
@@ -217,10 +218,11 @@ def grounded_answer(scope: dict, facts: dict) -> str:
             out.append("- No finding, prediction or incident mentions this VM.")
     for i in facts.get("incidents", []):
         rc = i.get("root_cause_candidate") or {}
+        rc_label = "Root-cause candidate" if i.get("root_is_problem_line", True) else "First related event (no warning or error line)"
         out += [f"**{i['incident_id']} – {i['title']}** ({i['severity']}, {i['status']})",
                 f"- Chain: {' -> '.join(i['service_chain'])}; origin {i['origin_service']}; "
                 f"{i['requests_linked']} requests and {i['events_linked']} events linked.",
-                f"- Root-cause candidate at {rc.get('time', '')[:19]} on {rc.get('service', '')}: {rc.get('message', '')[:200]}",
+                f"- {rc_label} at {rc.get('time', '')[:19]} on {rc.get('service', '')}: {rc.get('message', '')[:200]}",
                 f"- What to do: {i['recommended_action']}"]
     for f in facts.get("findings", []):
         out += [f"**{f['finding_id']} – {f['title']}**", f"- Why: {f['explanation']}",
