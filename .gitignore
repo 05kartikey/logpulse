@@ -1,0 +1,15 @@
+.env
+hack/
+data/raw/
+data/processed/
+__pycache__/
+*.pyc
+.bak/
+*.pt
+data/uploads/
+.DS_Store
+.streamlit/secrets.toml
+.venv/
+venv/
+*.log
+!tests/**

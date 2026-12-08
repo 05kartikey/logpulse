@@ -1,0 +1,93 @@
+# LogPulse – Predictive Incident Intelligence (Bosch hackathon)
+
+Multi-agent log intelligence for **any unstructured text logs**. Demo dataset: **OpenStack** from Loghub.
+
+The Parser Agent detects the format by itself (tested on OpenStack, HDFS, BGL, Hadoop, Spark, Zookeeper,
+Linux syslog, OpenSSH, Apache, Android and HealthApp line formats):
+- timestamp format (ISO, syslog, HDFS, BGL, Apache, Android, Spark, HealthApp, Proxifier, epoch)
+- log level, or an inferred level from words like error / failed / timeout when a format has none
+- component / service, and an entity id that groups related lines (VM instance, HDFS block, Hadoop app, UUID)
+- optional numbers when present: HTTP status, response time, "took N seconds", OpenStack resource usage
+- optional labels: per-line labels (BGL/Thunderbird) or a labels file (`anomaly_labels.txt`, `*label*.csv`)
+
+Try another dataset from the Loghub repo: `python -m agents.parser data/raw/loghub-repo/HDFS/HDFS_2k.log`
+
+## Setup (once per laptop)
+
+```bash
+cd ~/bosch-hack                     # unzip this project here
+source hack/bin/activate            # or: python3 -m venv hack && source hack/bin/activate
+pip install drain3 langgraph pandas pyarrow streamlit
+```
+
+## Get the data (about 58 MB)
+
+```bash
+mkdir -p data/raw/openstack && cd data/raw/openstack
+curl -L -o OpenStack.tar.gz "https://zenodo.org/records/3227177/files/OpenStack.tar.gz?download=1"
+tar -xzf OpenStack.tar.gz && ls -lh
+cd ../../..
+```
+Expected: `openstack_normal1.log`, `openstack_normal2.log`, `openstack_abnormal.log`, `anomaly_labels.txt`.
+If the files land in a subfolder, move the `.log` files and `anomaly_labels.txt` into `data/raw/openstack/`.
+
+Quick test on the small sample instead: `python -m agents.parser data/raw/loghub-repo/OpenStack/OpenStack_2k.log`
+
+## Run
+
+```bash
+python run_pipeline.py          # parser -> metrics (Supervisor, LangGraph)
+streamlit run app.py            # dashboard
+```
+Each agent also runs alone: `python -m agents.parser`, `python -m agents.metrics`.
+
+## Agents and files (data contract)
+
+| Agent | Owner | Reads | Writes |
+| --- | --- | --- | --- |
+| Supervisor (`run_pipeline.py`) | P1 | shared state | runs all agents |
+| Parser (`agents/parser.py`) | P2 | `data/raw/openstack/*.log`, `anomaly_labels.txt` | `data/processed/logs.parquet` |
+| Metrics (`agents/metrics.py`) | P3 | `logs.parquet` | `windows.parquet`, `instance_features.parquet`, `summary.json` |
+| Anomaly (`agents/anomaly.py`) | P4 | `windows.parquet`, `instance_features.parquet`, `logs.parquet` | `anomalies.json` |
+| Validate (`agents/validate.py`) | P4 | `anomalies.json`, labels | `validation.json` |
+| Insights (`agents/insights.py`) | P5 | `anomalies.json`, `summary.json`, `validation.json` | `insights.md` (Groq → Gemini → offline) |
+
+Every agent exposes `run(state: dict) -> dict`. Add a new agent's name to `NODES` in `run_pipeline.py`.
+
+### logs.parquet columns
+timestamp, source (normal/abnormal), service (nova-api / nova-compute / nova-scheduler), component, level, pid,
+request_id, instance_id, http_method, http_status, response_time, host_name, used_ram_mb, phys_ram_mb,
+used_disk_gb, phys_disk_gb, used_vcpus, total_vcpus, op, op_seconds, template_id, template, message, label
+
+### windows.parquet columns (per source × service × minute)
+log_count, error_count, warn_count, unique_templates, active_instances, http_requests, http_5xx, http_4xx,
+resp_mean, resp_p95, used_ram_mb, used_disk_gb, used_vcpus, op_seconds_mean, error_rate, warn_rate,
+plus `<metric>_baseline` and `<metric>_z` (rolling 60-minute baseline over past windows only)
+
+### instance_features.parquet (per instance)
+source, label, first_ts, last_ts, n_events, n_errors, n_warnings, n_templates, n_services, max_op_seconds,
+duration_s, and `cnt_<template_id>` counts for the top 50 templates
+
+## Milestone 1 talking points (fill numbers from `summary.json`)
+- Dataset: X lines, 3 OpenStack services, Y hours, Z labelled abnormal instances
+- Structure: parsed into N templates; linked by request ID and instance ID; extracted HTTP status, response time and compute resource usage
+- Key events: top events / top error and warning events (Events tab)
+- Baselines: normal response time p50/p95, normal error rate, normal instance lifecycle length
+- First signals: how abnormal instances differ from normal ones (Events tab table)
+
+## Rules
+- `incidents/labels` are used only to score results, never as detector input.
+- Never commit `.env` or `data/raw/`.
+
+## Milestone 2 – anomaly detection
+
+```bash
+python run_pipeline.py          # parser -> metrics -> anomaly -> validate
+python -m agents.insights       # LLM summary (needs GROQ_API_KEY or GEMINI_API_KEY in .env)
+streamlit run app.py            # Anomalies + Insights tabs
+```
+- Time-window detector: per-service z-score vs a rolling 60-minute baseline (>3σ in 2 of 3 minutes, or >6σ once)
+- Entity detector: Isolation Forest on entity lifecycles (event mix, errors, warnings, durations, rare events),
+  trained only on normal data when it exists, plus a robust rule for extremely slow operations
+- Every anomaly: plain-English reason, first warning time, evidence log lines
+- Validation uses labels only after detection (OpenStack: per-VM; BGL: per-line)

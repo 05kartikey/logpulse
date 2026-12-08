@@ -1,0 +1,10 @@
+pandas
+numpy
+pyarrow
+drain3
+langgraph
+streamlit
+scikit-learn
+groq
+google-genai
+python-dotenv

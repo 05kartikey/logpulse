@@ -1,0 +1,517 @@
+"""LogPulse dashboard (P5). Run:  streamlit run app.py
+
+Pick any dataset in the sidebar (OpenStack, any Loghub sample, or upload your own log file),
+click Analyse, and every tab shows that dataset's results.
+"""
+import json
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+from agents import runner
+from agents.io_utils import PATHS, load_df
+
+st.set_page_config(page_title="LogPulse", layout="wide")
+
+# ------------------------------------------------------------------ sidebar: dataset picker
+st.sidebar.header("Dataset")
+datasets = runner.list_datasets()
+up = st.sidebar.file_uploader("Upload any log file", type=None, help="Plain text, syslog, JSON lines, ... one event per line")
+if up is not None and st.sidebar.button("Add uploaded file", width="stretch"):
+    runner.save_upload(up.name, up.getvalue())
+    st.rerun()
+
+if not datasets:
+    st.error("No datasets found. Put OpenStack logs in data/raw/openstack/ or clone Loghub into data/raw/loghub-repo/.")
+    st.stop()
+
+names = [d["name"] for d in datasets]
+cur = runner.current()
+default_idx = next((i for i, d in enumerate(datasets) if cur and d["id"] == cur["id"]), 0)
+choice = st.sidebar.selectbox("Choose dataset", names, index=default_idx)
+ds = datasets[names.index(choice)]
+meta = runner.cached(ds)
+
+c1, c2 = st.sidebar.columns(2)
+if meta:
+    if c1.button("Load", width="stretch", help=f"Cached run ({meta['seconds']} s)"):
+        runner.activate(ds)
+        st.cache_data.clear()
+        st.rerun()
+    analyse_label = "Re-analyse"
+else:
+    analyse_label = "Analyse"
+if c2.button(analyse_label, type="primary", width="stretch"):
+    with st.spinner(f"Parsing and analysing {ds['name']} ..."):
+        runner.analyse(ds)
+    st.cache_data.clear()
+    st.rerun()
+
+cur = runner.current()
+if not cur or cur["id"] != ds["id"]:
+    st.sidebar.info("Click Load or Analyse to show this dataset.")
+
+
+# ------------------------------------------------------------------ data loading
+@st.cache_data
+def get_logs():
+    df = load_df(PATHS["logs"])
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    return df
+
+
+@st.cache_data
+def get_windows():
+    w = load_df(PATHS["windows"])
+    w["window_start"] = pd.to_datetime(w["window_start"])
+    return w
+
+
+@st.cache_data
+def get_json(path):
+    p = Path(path)
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+try:
+    logs = get_logs()
+    windows = get_windows()
+except FileNotFoundError:
+    st.title("LogPulse – Predictive Incident Intelligence")
+    st.info("Choose a dataset in the sidebar and click Analyse.")
+    st.stop()
+
+active = runner.current() or {"name": "last pipeline run", "id": ""}
+active_meta = next((runner.cached(d) for d in datasets if d["id"] == active.get("id")), None) or {}
+pstats = active_meta.get("parser_stats", {})
+summary = get_json(PATHS["summary"]) or {}
+processed = Path(PATHS["logs"]).parent
+anomalies = get_json(processed / "anomalies.json")
+validation = get_json(processed / "validation.json")
+
+st.title("LogPulse – Predictive Incident Intelligence")
+st.caption(f"Showing: **{active['name']}** · works on any text/JSON log")
+
+# ------------------------------------------------------------------ filters
+st.sidebar.header("Filters")
+sources = sorted(logs["source"].astype(str).unique())
+pick_src = st.sidebar.multiselect("Log source", sources, default=sources)
+services = sorted(logs["service"].astype(str).unique())
+pick_svc = st.sidebar.multiselect("Service", services, default=services)
+L = logs[logs["source"].astype(str).isin(pick_src) & logs["service"].astype(str).isin(pick_svc)]
+W = windows[windows["source"].astype(str).isin(pick_src) & windows["service"].astype(str).isin(pick_svc)]
+if L.empty:
+    st.warning("No rows match the filters.")
+    st.stop()
+
+tab_data, tab_over, tab_events, tab_agent, tab_anom, tab_custom, tab_ins = st.tabs(
+    ["Dataset", "Overview", "Events", "Log Analysis Agent", "Anomalies", "Custom Analysis", "Insights"])
+
+# ------------------------------------------------------------------ Dataset: what the parser detected
+with tab_data:
+    files = pstats.get("files", [])
+    fmt = ", ".join(sorted({f.get("timestamp_format") or "?" for f in files})) if files else "?"
+    c = st.columns(5)
+    c[0].metric("Detected format", fmt)
+    c[1].metric("Lines parsed", f"{len(logs):,}")
+    c[2].metric("Event templates", logs["template_id"].nunique())
+    c[3].metric("Levels read from log", f"{1 - logs['level_inferred'].mean():.0%}" if "level_inferred" in logs else "n/a")
+    has_labels = int(logs["label"].sum()) > 0 if "label" in logs else False
+    c[4].metric("Ground-truth labels", "yes" if has_labels else "none")
+    if active_meta.get("seconds") is not None:
+        st.caption(f"Parsed in {active_meta['seconds']} s · engine: {pstats.get('template_engine', '?')}")
+
+    st.subheader("Raw input → structured output")
+    left, right = st.columns(2)
+    left.caption("Raw lines (unstructured)")
+    raw = runner.raw_preview(active_meta.get("path", "")) if active_meta.get("path") else []
+    left.code("\n".join(raw) if raw else "(not available)", language=None)
+    right.caption("What the parser extracted")
+    cols = [c for c in ["timestamp", "service", "level", "entity_id", "template"] if c in logs]
+    right.dataframe(logs.sort_values("timestamp").head(5)[cols], width="stretch", hide_index=True)
+
+    st.subheader("Fields found in this dataset")
+    found = {
+        "Timestamps": True,
+        "Log levels": "level_inferred" in logs and not logs["level_inferred"].all(),
+        "Components / services": logs["service"].nunique() > 1,
+        "Entity IDs (VM, block, app...)": logs["entity_id"].notna().any() if "entity_id" in logs else False,
+        "HTTP status": logs["http_status"].notna().any(),
+        "Response time": logs["response_time"].notna().any(),
+        "Resource usage": logs["used_ram_mb"].notna().any(),
+        "Labels": has_labels,
+    }
+    st.dataframe(pd.DataFrame({"Field": list(found), "Present": ["yes" if v else "no" for v in found.values()]}),
+                 width="stretch", hide_index=True)
+
+# ------------------------------------------------------------------ Overview
+with tab_over:
+    c = st.columns(6)
+    c[0].metric("Log lines", f"{len(L):,}")
+    c[1].metric("Services", L["service"].nunique())
+    c[2].metric("Event templates", L["template_id"].nunique())
+    c[3].metric("Entities", L["instance_id"].nunique() if "instance_id" in L else 0)
+    err = L["level"].isin(["ERROR", "CRITICAL", "FATAL", "WARNING"]).mean()
+    c[4].metric("Warning+error share", f"{err:.2%}")
+    c[5].metric("Time span (h)", round((L["timestamp"].max() - L["timestamp"].min()).total_seconds() / 3600, 1))
+    st.caption(f"From {L['timestamp'].min()} to {L['timestamp'].max()}")
+
+    top_svc = L["service"].value_counts().head(8).index
+    Wt = W[W["service"].isin(top_svc)]
+    left, right = st.columns(2)
+    left.subheader("Log volume per minute")
+    left.line_chart(Wt.pivot_table(index="window_start", columns="service", values="log_count", aggfunc="sum").fillna(0))
+    right.subheader("Warnings + errors per minute")
+    W2 = Wt.assign(err_warn=Wt["error_count"] + Wt["warn_count"])
+    right.line_chart(W2.pivot_table(index="window_start", columns="service", values="err_warn", aggfunc="sum").fillna(0))
+
+    api = W[W["resp_p95"].notna()]
+    res = L[L["used_ram_mb"].notna()].set_index("timestamp")[["used_ram_mb", "used_vcpus", "used_disk_gb"]]
+    if len(api) or len(res):
+        left, right = st.columns(2)
+        if len(api):
+            left.subheader("Response time p95 (s)")
+            left.line_chart(api.pivot_table(index="window_start", columns="source", values="resp_p95", aggfunc="mean"))
+        if len(res):
+            r = res.resample("1min").last().ffill()
+            right.subheader("Compute resource usage")
+            right.caption("Used RAM (MB)")
+            right.line_chart(r[["used_ram_mb"]])
+            right.caption("Used vCPUs and disk (GB)")
+            right.line_chart(r[["used_vcpus", "used_disk_gb"]])
+
+    if summary.get("baseline_normal"):
+        st.subheader("Normal baselines")
+        st.json({k: v for k, v in summary["baseline_normal"].items() if v is not None})
+
+# ------------------------------------------------------------------ Events
+with tab_events:
+    left, right = st.columns(2)
+    left.subheader("Top events")
+    top = L.groupby(["template_id", "template"]).size().reset_index(name="count").sort_values("count", ascending=False)
+    left.dataframe(top.head(15), width="stretch", hide_index=True)
+    right.subheader("Warnings & errors by event")
+    ew = L[L["level"].isin(["ERROR", "CRITICAL", "FATAL", "WARNING"])]
+    if len(ew):
+        right.dataframe(ew.groupby(["level", "template"]).size().reset_index(name="count")
+                        .sort_values("count", ascending=False).head(15), width="stretch", hide_index=True)
+    else:
+        right.info("No warnings or errors in the selection.")
+    left, right = st.columns(2)
+    left.subheader("Levels by service")
+    left.bar_chart(L[L["service"].isin(top_svc)].pivot_table(index="service", columns="level", values="message",
+                                                            aggfunc="size").fillna(0))
+    if L["http_status"].notna().any():
+        right.subheader("HTTP status codes")
+        right.bar_chart(L["http_status"].dropna().astype(int).astype(str).value_counts())
+    if summary.get("normal_vs_abnormal_instances"):
+        st.subheader("Normal vs abnormal entities (median)")
+        st.dataframe(pd.DataFrame(summary["normal_vs_abnormal_instances"]).T, width="stretch")
+    if summary.get("rare_events"):
+        st.subheader("Rare events (seen 3 times or fewer)")
+        st.dataframe(pd.DataFrame(summary["rare_events"]), width="stretch", hide_index=True)
+
+# ------------------------------------------------------------------ Anomalies (Milestone 2)
+# ------------------------------------------------------------------ Log Analysis Agent report
+with tab_agent:
+    from agents import log_report
+
+    st.subheader("Log Analysis Agent – report")
+    st.caption("Combines the Parser, Metrics and Anomaly agents into one verdict: health status, service health, "
+               "key findings and early warning signals with evidence. Labels are never used here.")
+    if not anomalies:
+        st.info("No anomaly results for this dataset yet – click Re-analyse in the sidebar.")
+    else:
+        rep = log_report.build_report(L, W, summary, anomalies)
+        colour = {"Healthy": "green", "Watch": "orange", "Degraded": "orange", "Critical": "red"}[rep["health"]]
+        st.markdown(f"### System health: :{colour}[{rep['health']}]")
+        st.write(rep["headline"])
+        k = rep["counts"]
+        c = st.columns(5)
+        c[0].metric("Log lines", f"{k['lines']:,}")
+        c[1].metric("Warnings + errors", f"{k['warnings'] + k['errors']:,}")
+        c[2].metric("High-severity anomalies", k["high"])
+        c[3].metric("Medium / low", f"{k['medium']} / {k['low']}")
+        c[4].metric("Services affected", f"{k['services_affected']} / {k['services']}")
+
+        st.markdown("#### Key findings")
+        for f in rep["findings"]:
+            st.markdown(f"- {f}")
+
+        st.markdown("#### Service health")
+        sv = pd.DataFrame(rep["services"])
+        if len(sv):
+            icon = {"Healthy": "🟢", "Watch": "🟡", "Degraded": "🟠", "Critical": "🔴"}
+            sv.insert(0, "", sv["status"].map(icon))
+            st.dataframe(sv[["", "service", "status", "lines", "errors", "warnings", "warn_error_share",
+                             "anomalies", "peak_severity", "trend"]],
+                         width="stretch", hide_index=True,
+                         column_config={"warn_error_share": st.column_config.NumberColumn("warn+error share", format="percent")})
+
+        st.markdown("#### Early warning signals")
+        ew = rep["early_warnings"]
+        if not ew:
+            st.caption("No early warning signals.")
+        for s in ew[:15]:
+            dot = {"High": "🔴", "Medium": "🟠", "Low": "🟡"}.get(s["severity"], "⚪")
+            with st.expander(f"{dot} {s['severity']} · {s['when']} · {s['where']}"):
+                st.write(s["signal"])
+                if s.get("lead_time_s"):
+                    st.caption(f"Warning came {s['lead_time_s']} s before the anomaly.")
+                if s["evidence"]:
+                    st.code(s["evidence"], language=None)
+
+        d1, d2 = st.columns(2)
+        d1.download_button("Download report (Markdown)", log_report.to_markdown(rep, active["name"]),
+                           file_name="log_analysis_report.md", width="stretch")
+        d2.download_button("Download agent output (JSON)", json.dumps(rep, indent=2, default=str),
+                           file_name="log_analysis_report.json", width="stretch")
+        with st.expander("Raw agent output (JSON)"):
+            st.json(rep, expanded=False)
+
+with tab_anom:
+    if not anomalies:
+        st.info("No anomaly results for this dataset yet – click Re-analyse in the sidebar (or run python run_pipeline.py).")
+    else:
+        A = pd.DataFrame(anomalies.get("episodes", []) if isinstance(anomalies, dict) else anomalies)
+        smry = anomalies.get("summary", {}) if isinstance(anomalies, dict) else {}
+        c = st.columns(4)
+        c[0].metric("Anomalies found", len(A))
+        c[1].metric("Time-window spikes", smry.get("window_episodes", 0))
+        c[2].metric("Unusual entities", smry.get("entity_anomalies", 0))
+        c[3].metric("Rare / unseen event types", smry.get("rare_templates", 0))
+        st.caption("Method: " + smry.get("method", "") + ". Labels are never used for detection.")
+        em = smry.get("entity_model", {})
+        if em and not em.get("used"):
+            st.caption(f"Entity model skipped: {em.get('why')}")
+
+        # validation first: this is the proof
+        v = validation or {}
+        if v.get("entity_level"):
+            e = v["entity_level"]
+            st.subheader("Validation against the labelled failures")
+            c = st.columns(5)
+            c[0].metric("Failures caught", f"{e['true_positives']} / {e['labelled_failures']}")
+            c[1].metric("Recall", f"{e['recall']:.0%}")
+            c[2].metric("Precision", f"{e['precision']:.0%}")
+            c[3].metric("False alarms", e["false_positives"])
+            c[4].metric("Median warning lead time", f"{e['median_lead_time_s']} s" if e.get("median_lead_time_s") is not None else "n/a")
+            st.caption(f"Evaluated on {e['evaluated_on']}.")
+            st.dataframe(pd.DataFrame(e["failures"]), width="stretch", hide_index=True)
+        elif v.get("window_level"):
+            wl = v["window_level"]
+            st.subheader("Validation against labelled log lines")
+            c = st.columns(3)
+            c[0].metric("Episodes containing labelled lines", f"{wl['episodes_with_labelled_lines']} / {wl['episodes']}")
+            c[1].metric("Episode precision", f"{wl['episode_precision']:.0%}")
+            c[2].metric("Labelled minutes covered", f"{wl['labelled_minutes_covered']} / {wl['labelled_minutes']}")
+        elif v:
+            st.caption(v.get("note", ""))
+
+        if len(A):
+            import altair as alt
+
+            A["start_ts"] = pd.to_datetime(A["start"], format="mixed", errors="coerce")
+            A["kind"] = A["type"].map({"entity": "Unusual entity", "time_window": "Time-window spike"}).fillna(A["type"])
+            A["who"] = A["entity_id"].where(A["entity_id"].notna(), A["service"]) if "entity_id" in A else A["service"]
+            A["status"] = A["label"].map({1: "labelled failure"}).fillna("") if "label" in A else ""
+            st.subheader("Anomalies over time")
+            st.caption("Each dot is one anomaly: position = when it started, height = anomaly score. Hover for details.")
+            dots = (alt.Chart(A.dropna(subset=["start_ts"]))
+                    .mark_circle(size=140, opacity=0.85)
+                    .encode(x=alt.X("start_ts:T", title="Time"),
+                            y=alt.Y("score:Q", title="Anomaly score", scale=alt.Scale(domain=[0, 1.05])),
+                            color=alt.Color("kind:N", title="Type"),
+                            shape=alt.Shape("status:N", title="Ground truth"),
+                            tooltip=["episode_id", "kind", "who", "start", "score", "status", "reason"])
+                    .properties(height=320)
+                    .interactive())
+            st.altair_chart(dots)
+
+            st.subheader("Anomalies per hour")
+            span = pd.date_range(L["timestamp"].min().floor("1h"), L["timestamp"].max().ceil("1h"), freq="1h")
+            per_hour = (A.dropna(subset=["start_ts"]).assign(hour=lambda d: d["start_ts"].dt.floor("1h"))
+                        .pivot_table(index="hour", columns="kind", values="episode_id", aggfunc="count")
+                        .reindex(span, fill_value=0).fillna(0))
+            st.bar_chart(per_hour)
+
+            st.subheader("Early warning signals (top 10)")
+            show = [c for c in ["episode_id", "type", "service", "entity_id", "start", "first_warning",
+                                "lead_time_s", "score", "reason"] if c in A]
+            st.dataframe(A[show].head(10), width="stretch", hide_index=True)
+
+            st.subheader("Evidence")
+            kinds = sorted(A["type"].unique())
+            pick = st.multiselect("Show", kinds, default=kinds)
+            for _, row in A[A["type"].isin(pick)].head(25).iterrows():
+                who = row["entity_id"] if pd.notna(row.get("entity_id")) else row.get("service")
+                tag = " · labelled failure" if row.get("label") == 1 else ""
+                with st.expander(f"#{row['episode_id']} {row['type']} · {who} · {row['start']} · score {row['score']}{tag}"):
+                    st.write(row.get("reason", ""))
+                    if pd.notna(row.get("first_warning")) and row.get("first_warning"):
+                        st.caption(f"First warning sign: {row['first_warning']}")
+                    for line in row.get("evidence", []) or []:
+                        st.code(line, language=None)
+
+# ------------------------------------------------------------------ Custom Analysis: user-defined metrics
+with tab_custom:
+    import altair as alt
+    from agents import custom
+
+    st.subheader("Custom Analysis – define a metric, find its anomalies")
+    st.caption("Choose which log lines to watch and what to measure. The agent learns that metric's normal level "
+               "from the past windows and flags windows that break away from it, with evidence. Labels are never used.")
+
+    saved = custom.load_specs()
+    starts = ["Blank metric"] + list(custom.PRESETS) + [f"Saved: {x['name']}" for x in saved]
+    start = st.selectbox("Start from", starts, help="A preset or a saved definition fills the form; change anything.")
+    if start in custom.PRESETS:
+        base = {**custom.DEFAULT, **custom.PRESETS[start]}
+    elif start.startswith("Saved: "):
+        base = {**custom.DEFAULT, **next(x for x in saved if x["name"] == start[7:])}
+    else:
+        base = dict(custom.DEFAULT)
+    k = "cm_" + str(abs(hash(start)))  # new widget keys per starting point, so the form refills
+
+    svc_opts = sorted(L["service"].astype(str).unique())
+    lvl_opts = sorted(set(L["level"].astype(str).str.upper().unique()) | {"ERROR", "WARNING"})
+    tcount = L.groupby(["template_id", "template"]).size().sort_values(ascending=False).head(300)
+    tmpl_label = {t: f"{t} · {str(tx)[:80]} ({c:,})" for (t, tx), c in tcount.items()}
+    num_opts = [c for c in custom.NUMERIC_COLS if c in L and L[c].notna().any()]
+
+    with st.form(k):
+        c1, c2 = st.columns(2)
+        name = c1.text_input("Metric name", base["name"], key=k + "name")
+        measure = c2.selectbox("Measure per window", custom.MEASURES, index=custom.MEASURES.index(base["measure"]),
+                               key=k + "meas", help="count = matching lines · rate = matching / all lines of the "
+                               "service · mean/p95/max/sum = of a number")
+        st.markdown("**Which log lines**")
+        c1, c2 = st.columns(2)
+        services = c1.multiselect("Services (empty = all)", svc_opts,
+                                  [x for x in base["services"] if x in svc_opts], key=k + "svc")
+        levels = c2.multiselect("Levels (empty = all)", lvl_opts,
+                                [x for x in base["levels"] if x in lvl_opts], key=k + "lvl")
+        c1, c2 = st.columns([3, 1])
+        text = c1.text_input("Message contains", base["text"], key=k + "txt",
+                             placeholder="e.g. timeout   or with regex: fail|refused")
+        regex = c2.checkbox("Regex", bool(base["regex"]), key=k + "rx")
+        templates = st.multiselect("Event templates (empty = all)", list(tmpl_label),
+                                   [x for x in base["templates"] if x in tmpl_label],
+                                   format_func=lambda t: tmpl_label.get(t, t), key=k + "tpl")
+        st.markdown("**Number to measure** (only for mean / p95 / max / sum)")
+        c1, c2 = st.columns(2)
+        vc_opts = ["–"] + num_opts
+        value_col = c1.selectbox("Parsed column", vc_opts,
+                                 index=vc_opts.index(base["value_col"]) if base["value_col"] in vc_opts else 0,
+                                 key=k + "vc")
+        extract = c2.text_input("…or extract from message (regex, 1st group)", base["extract_regex"], key=k + "ex",
+                                placeholder=r"e.g. time: ([\d.]+)")
+        st.markdown("**When is it an anomaly**")
+        c1, c2, c3, c4 = st.columns(4)
+        window = c1.selectbox("Window", custom.WINDOWS, index=custom.WINDOWS.index(base["window"]), key=k + "win")
+        nbase = c2.number_input("Baseline (past windows)", 5, 1440, int(base["baseline_windows"]), key=k + "nb")
+        sigma = c3.slider("Sensitivity (σ)", 1.5, 8.0, float(base["sigma"]), 0.5, key=k + "sig",
+                          help="Lower = more alerts")
+        persist = c4.selectbox("Must repeat in … of 3 windows", [1, 2, 3], index=int(base["persist"]) - 1,
+                               key=k + "per")
+        c1, c2, c3 = st.columns(3)
+        dirs = ["up", "down", "both"]
+        direction = c1.selectbox("Direction", dirs, index=dirs.index(base["direction"]), key=k + "dir")
+        thr = c2.text_input("Fixed threshold (optional)", "" if base["fixed_threshold"] is None
+                            else str(base["fixed_threshold"]), key=k + "thr")
+        split = c3.checkbox("Separate baseline per service", bool(base["split_by_service"]), key=k + "split")
+        b1, b2 = st.columns(2)
+        go = b1.form_submit_button("Run analysis", type="primary", width="stretch")
+        go_save = b2.form_submit_button("Run and save definition", width="stretch")
+
+    if go or go_save:
+        spec = {"name": name.strip() or "My metric", "services": services, "levels": levels, "text": text,
+                "regex": regex, "templates": templates, "measure": measure,
+                "value_col": None if value_col == "–" else value_col, "extract_regex": extract.strip(),
+                "window": window, "baseline_windows": int(nbase), "sigma": float(sigma), "persist": int(persist),
+                "direction": direction, "split_by_service": split, "fixed_threshold": None}
+        try:
+            spec["fixed_threshold"] = float(thr) if thr.strip() else None
+        except ValueError:
+            st.warning("Fixed threshold must be a number – ignored.")
+        try:
+            with st.spinner("Computing the metric and its baseline ..."):
+                st.session_state["custom_result"] = custom.compute(L, spec)
+            if go_save:
+                custom.save_spec(spec)
+                st.toast(f"Saved '{spec['name']}'")
+        except Exception as e:
+            st.error(f"Could not compute this metric: {e}")
+            st.session_state.pop("custom_result", None)
+
+    res = st.session_state.get("custom_result")
+    if res:
+        st.markdown(f"**{res['spec']['name']}** – {res['description']}")
+        ser, eps = res["series"], res["episodes"]
+        c = st.columns(4)
+        c[0].metric("Matching lines", f"{res['matched_lines']:,}")
+        c[1].metric("Windows analysed", f"{len(ser):,}")
+        c[2].metric("Anomalies", len(eps))
+        c[3].metric("Groups", ser["group"].nunique() if len(ser) else 0)
+        if res["note"]:
+            st.info(res["note"])
+        if len(ser):
+            alt.data_transformers.disable_max_rows()
+            groups = (ser.groupby("group")["flag"].sum().sort_values(ascending=False).index[:6].tolist())
+            show = ser[ser["group"].isin(groups)]
+            if len(groups) < ser["group"].nunique():
+                st.caption(f"Chart shows the {len(groups)} groups with the most anomalies.")
+            sel = alt.selection_interval(bind="scales", encodings=["x"])
+            line = alt.Chart(show).mark_line(strokeWidth=1).encode(
+                x=alt.X("window_start:T", title="Time"), y=alt.Y("value:Q", title=res["spec"]["name"]),
+                color=alt.Color("group:N", title="Group"))
+            basel = alt.Chart(show).mark_line(strokeDash=[4, 3], opacity=0.6).encode(
+                x="window_start:T", y="baseline:Q", color=alt.Color("group:N", legend=None))
+            pts = alt.Chart(show[show["flag"]]).mark_circle(size=90, color="red").encode(
+                x="window_start:T", y="value:Q",
+                tooltip=["group", "window_start", alt.Tooltip("value:Q", format=".4g"),
+                         alt.Tooltip("baseline:Q", format=".4g"), alt.Tooltip("z:Q", format=".1f")])
+            st.altair_chart((line + basel + pts).add_params(sel).properties(height=320))
+            st.caption("Solid = metric, dashed = learned baseline, red dots = anomalous windows. Drag to zoom.")
+        if eps:
+            st.markdown("#### Anomalies for this metric")
+            tbl = pd.DataFrame(eps)
+            st.dataframe(tbl[["group", "start", "end", "peak_value", "baseline", "peak_sigma", "score",
+                              "first_rise", "lead_time_s", "matching_lines", "reason"]],
+                         width="stretch", hide_index=True)
+            for e in eps[:15]:
+                with st.expander(f"{e['group']} · {e['start']} · score {e['score']}"):
+                    st.write(e["reason"])
+                    if e["first_rise"]:
+                        st.caption(f"Early signal: the metric started rising at {e['first_rise']} "
+                                   f"({e['lead_time_s']} s before the alert).")
+                    for line_ in e["evidence"]:
+                        st.code(line_, language=None)
+            st.download_button("Download results (JSON)", json.dumps(
+                {"metric": res["spec"], "description": res["description"], "episodes": eps}, indent=2, default=str),
+                file_name=f"custom_{res['spec']['name'].replace(' ', '_')}.json")
+
+    if saved:
+        with st.expander(f"Saved definitions ({len(saved)})"):
+            for x in saved:
+                a, b = st.columns([5, 1])
+                a.markdown(f"**{x['name']}** – {custom.describe(x)}")
+                if b.button("Delete", key="del_" + x["name"]):
+                    custom.delete_spec(x["name"])
+                    st.rerun()
+
+# ------------------------------------------------------------------ Insights
+with tab_ins:
+    st.write("Plain-English summary of the findings (LLM: Groq, then Gemini; offline summary if neither is reachable).")
+    saved = processed / "insights.md"
+    if st.button("Generate insights", type="primary"):
+        with st.spinner("Writing the summary ..."):
+            from agents import insights
+            out = insights.run({})
+        st.caption(f"Engine: {out.get('insights_engine')}")
+        if out.get("insights_errors") and out.get("insights_engine") == "offline":
+            st.caption("LLM not reachable: " + " | ".join(out["insights_errors"]))
+        st.markdown(out.get("insights_text", ""))
+    elif saved.exists():
+        st.markdown(saved.read_text())
