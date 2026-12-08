@@ -24,7 +24,7 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 def _load(name):
     p = PROC / name
-    return json.loads(p.read_text()) if p.exists() else None
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
 
 def build_context(top_n: int = 10) -> dict:
@@ -132,7 +132,7 @@ def run(state: dict | None = None) -> dict:
         state["insights_verification"] = record_insights(engine, removed, len(text))
     except Exception as e:  # verification must never block the summary
         state.setdefault("insights_errors", []).append(f"verification: {type(e).__name__}: {e}")
-    (PROC / "insights.md").write_text(text)
+    (PROC / "insights.md").write_text(text, encoding="utf-8")
     state.update({"insights_text": text, "insights_engine": engine})
     return state
 

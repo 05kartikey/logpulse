@@ -33,13 +33,13 @@ def run(state: dict | None = None) -> dict:
     state = dict(state or {})
     logs = load_df(state.get("logs_path", PATHS["logs"]))
     logs["timestamp"] = pd.to_datetime(logs["timestamp"])
-    anomalies = json.loads(ANOM.read_text()) if ANOM.exists() else {"episodes": []}
+    anomalies = json.loads(ANOM.read_text(encoding="utf-8")) if ANOM.exists() else {"episodes": []}
     eps = anomalies.get("episodes", [])
     out: dict = {"labels_available": bool("label" in logs and logs["label"].sum() > 0)}
 
     if not out["labels_available"]:
         out["note"] = "This dataset has no ground-truth labels, so detections are reported but cannot be scored."
-        OUT.write_text(json.dumps(out, indent=2))
+        OUT.write_text(json.dumps(out, indent=2), encoding="utf-8")
         state.update({"validation_path": str(OUT), "validation": out})
         return state
 
@@ -92,7 +92,7 @@ def run(state: dict | None = None) -> dict:
             "minute_recall": round(len(covered) / len(bad_windows), 3) if bad_windows else 0.0,
         }
 
-    OUT.write_text(json.dumps(out, indent=2, default=str))
+    OUT.write_text(json.dumps(out, indent=2, default=str), encoding="utf-8")
     state.update({"validation_path": str(OUT), "validation": out})
     return state
 

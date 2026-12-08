@@ -237,7 +237,7 @@ def run(state: dict | None = None) -> dict:
         },
         "episodes": episodes,
     }
-    OUT.write_text(json.dumps(result, indent=2, default=str))
+    OUT.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
     state.update({"anomalies_path": str(OUT), "anomaly_summary": result["summary"]})
     return state
 

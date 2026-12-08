@@ -161,7 +161,7 @@ def run(state: dict | None = None) -> dict:
         for ext in (".parquet", ".csv"):
             Path(PATHS["instances"]).with_suffix(ext).unlink(missing_ok=True)
     summary = build_summary(df, w, inst)
-    Path(PATHS["summary"]).write_text(json.dumps(summary, indent=2, default=str))
+    Path(PATHS["summary"]).write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
     state.update({"windows_path": wpath, "instances_path": ipath, "summary_path": PATHS["summary"],
                   "metrics_summary": summary})
     return state

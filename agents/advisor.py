@@ -48,7 +48,7 @@ SAMPLE_QUESTIONS = ["What should I fix first?", "Which service is at risk?", "Wh
 def _j(name: str):
     p = PROC / name
     try:
-        return json.loads(p.read_text()) if p.exists() else None
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
     except Exception:
         return None
 
@@ -592,7 +592,7 @@ def run(state: dict | None = None) -> dict:
     out = {"recommendations": recs, "sample_answers": samples,
            "summary": {"recommendations": len(recs), "p1": sum(r["priority"] == "P1" for r in recs),
                        "p2": sum(r["priority"] == "P2" for r in recs), "p3": sum(r["priority"] == "P3" for r in recs)}}
-    OUT.write_text(json.dumps(out, indent=2, default=str))
+    OUT.write_text(json.dumps(out, indent=2, default=str), encoding="utf-8")
     state["advisor_path"] = str(OUT)
     state["advisor_summary"] = out["summary"]
     print(f"  {out['summary']}")

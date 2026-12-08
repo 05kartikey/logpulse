@@ -19,6 +19,9 @@ How it works (labels are never used):
      (known roles for OpenStack services), the calls actually observed between services (learned from request
      IDs), the hosts (named in its lines, else from the same service's resource reports), IP addresses, and
      environment / version when the logs carry them ("not in logs" otherwise - never guessed).
+  7. PAIRWISE SCORE (teammate's method): every pair of findings is scored from temporal proximity (30%), shared
+     services (20%), shared event types (25%), shared error codes (15%) and shared request IDs / same VM (10%);
+     "related" at >= 0.60 with supporting evidence, "recurrence" when the event types match far apart in time.
   correlate(episodes) does steps 1, 4 and 5 on plain episode dicts without logs (mock data, tests).
 
 Reads   logs.parquet, findings.json
@@ -122,6 +125,88 @@ def impact(group: list[dict], ev: pd.DataFrame) -> dict:
             "duration_s": round((e - s).total_seconds(), 1),
             "error_lines": int(lv.isin(["ERROR", "CRITICAL", "FATAL"]).sum()),
             "warning_lines": int(lv.isin(["WARNING", "WARN"]).sum())}
+
+
+# ------------------------------------------------------------------ pairwise correlation score
+# Contributed by a teammate (pairwise approach, branch correlation-pairwise) and merged here: every pair of findings
+# gets a score from weighted, explainable factors; a pair is RELATED when the score passes the threshold, they come
+# from the same run, overlap in time and share supporting evidence; a RECURRENCE when they share the event types but
+# are far apart in time.
+PAIR_TIME_WINDOW_S = 300
+PAIR_THRESHOLD = 0.60
+PAIR_WEIGHTS = {"temporal": 0.30, "service": 0.20, "templates": 0.25, "error_codes": 0.15, "evidence": 0.10}
+
+
+def _jaccard(a, b) -> float:
+    a, b = set(a or []), set(b or [])
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
+def temporal_score(a: dict, b: dict) -> float:
+    sa, ea, sb, eb = (pd.Timestamp(x) for x in (a["start"], a["end"], b["start"], b["end"]))
+    gap = max(0.0, (sb - ea).total_seconds(), (sa - eb).total_seconds())
+    proximity = max(0.0, 1 - gap / PAIR_TIME_WINDOW_S)
+    longest = max(1.0, (ea - sa).total_seconds(), (eb - sb).total_seconds())
+    return proximity * min(1.0, PAIR_TIME_WINDOW_S / longest)  # very long episodes overlap everything: penalise
+
+
+def correlate_pair(a: dict, b: dict) -> dict:
+    """a, b: dicts with id, start, end, service, source, template_ids, error_codes, request_ids, entity_id."""
+    t = temporal_score(a, b)
+    factors, weights, reasons = {"temporal": t}, {"temporal": PAIR_WEIGHTS["temporal"]}, []
+    if t > 0:
+        reasons.append("close in time")
+    for name, la, lb, why in (("service", set(str(a.get("service", "")).split(", ")), set(str(b.get("service", "")).split(", ")),
+                               "overlapping services"),
+                              ("templates", a.get("template_ids"), b.get("template_ids"), "shared event types"),
+                              ("error_codes", a.get("error_codes"), b.get("error_codes"), "shared error codes")):
+        if la and lb:
+            factors[name], weights[name] = _jaccard(la, lb), PAIR_WEIGHTS[name]
+            if factors[name] > 0:
+                reasons.append(why)
+    ev = []
+    if a.get("request_ids") and b.get("request_ids"):
+        ev.append(_jaccard(a["request_ids"], b["request_ids"]))
+        if ev[-1] > 0:
+            reasons.append("shared request IDs")
+    if a.get("entity_id") and b.get("entity_id"):
+        ev.append(float(a["entity_id"] == b["entity_id"]))
+        if ev[-1] > 0:
+            reasons.append("same VM")
+    if ev:
+        factors["evidence"], weights["evidence"] = max(ev), PAIR_WEIGHTS["evidence"]
+    coverage = sum(weights.values())
+    score = sum(factors[k] * weights[k] for k in factors) / coverage
+    same_source = a.get("source") == b.get("source")
+    support = any(factors.get(k, 0) > 0 for k in ("templates", "error_codes", "evidence"))
+    related = same_source and t > 0 and support and coverage >= 0.40 and score >= PAIR_THRESHOLD
+    recurring = same_source and t == 0 and factors.get("service", 0) > 0 and factors.get("templates", 0) >= 0.80
+    return {"from": a["id"], "to": b["id"], "score": round(score, 4), "related": related, "recurring": recurring,
+            "relationship": "incident" if related else "recurrence" if recurring else "unrelated",
+            "factors": {k: round(v, 4) for k, v in factors.items()}, "reasons": reasons}
+
+
+def pair_features(f: dict, logs: pd.DataFrame) -> dict:
+    ev = related_events([f], logs)
+    lv = ev["level"].astype(str).str.upper() if len(ev) else pd.Series(dtype=str)
+    prob = ev[lv.isin(PROBLEM)] if len(ev) else ev
+    return {"id": f["finding_id"], "start": f["window_start"], "end": f["window_end"], "service": f["service"],
+            "source": str(ev["source"].mode().iloc[0]) if len(ev) else None,
+            "template_ids": sorted(set((prob if len(prob) else ev)["template_id"].astype(str))) if len(ev) else [],
+            "error_codes": error_codes(prob["message"].tolist()) if len(prob) else [],
+            "request_ids": sorted(set(ev["request_id"].dropna().astype(str))) if len(ev) else [],
+            "entity_id": f.get("entity_id")}
+
+
+def pairwise(findings: list[dict], logs: pd.DataFrame) -> list[dict]:
+    feats = [pair_features(f, logs) for f in findings]
+    out = []
+    for i in range(len(feats)):
+        for j in range(i + 1, len(feats)):
+            r = correlate_pair(feats[i], feats[j])
+            if r["relationship"] != "unrelated":
+                out.append(r)
+    return sorted(out, key=lambda r: -r["score"])
 
 
 def error_codes(texts) -> list[str]:
@@ -263,7 +348,7 @@ def run(state: dict | None = None) -> dict:
     fp = PROC / "findings.json"
     if not fp.exists():
         raise FileNotFoundError("findings.json not found – run the Incident Agent first.")
-    findings = [f for f in json.loads(fp.read_text()).get("findings", []) if not f.get("is_benign_noise")]
+    findings = [f for f in json.loads(fp.read_text(encoding="utf-8")).get("findings", []) if not f.get("is_benign_noise")]
     logs = load_df(state.get("logs_path", PATHS["logs"]))
     logs["timestamp"] = pd.to_datetime(logs["timestamp"], format="mixed", errors="coerce")
     for c in ("request_id", "instance_id"):
@@ -316,6 +401,10 @@ def run(state: dict | None = None) -> dict:
             "impact": impact(g, ev),
             "timeline": timeline(ev)})
     incidents.sort(key=lambda i: (-SEV.get(i["severity"], 0), -i["severity_score"]))
+    pairs = pairwise(findings, logs) if len(findings) <= 150 else []
+    for inc in incidents:
+        members = set(inc["findings"])
+        inc["pair_scores"] = [p for p in pairs if p["from"] in members and p["to"] in members][:10]
     rec = recurring(incidents)
     for r in rec:
         r["label"] = r["signature"].split(": ", 1)[-1]
@@ -324,10 +413,14 @@ def run(state: dict | None = None) -> dict:
                "findings_grouped": len(findings), "events_linked": sum(i["events_linked"] for i in incidents),
                "recurring_problems": len(rec),
                "error_codes": sorted({c for i in incidents for c in i["error_codes"]}),
-               "observed_dependencies": deps[:10]}
+               "observed_dependencies": deps[:10],
+               "related_pairs": sum(p["related"] for p in pairs), "recurrence_pairs": sum(p["recurring"] for p in pairs)}
     OUT.write_text(json.dumps({"summary": summary, "rules": {"group_gap_minutes": GROUP_GAP_MIN,
                                                              "active_max_minutes": ACTIVE_MAX_MIN},
-                               "recurring": rec, "incidents": incidents}, indent=2, default=str))
+                               "pair_rules": {"weights": PAIR_WEIGHTS, "threshold": PAIR_THRESHOLD,
+                                              "time_window_s": PAIR_TIME_WINDOW_S},
+                               "pairs": pairs[:100], "recurring": rec, "incidents": incidents},
+                              indent=2, default=str), encoding="utf-8")
     state["correlation_path"] = str(OUT)
     state["correlation_summary"] = summary
     print(f"  {summary}")

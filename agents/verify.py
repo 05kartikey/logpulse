@@ -195,22 +195,22 @@ def run(state: dict | None = None) -> dict:
     items = []
     fp = PROC / "findings.json"
     if fp.exists():
-        items += verify_findings(json.loads(fp.read_text()).get("findings", []))
+        items += verify_findings(json.loads(fp.read_text(encoding="utf-8")).get("findings", []))
     ap = PROC / "advisor.json"
     if ap.exists():  # every recommendation's "why" must come from its own facts
-        for r in json.loads(ap.read_text()).get("recommendations", []):
+        for r in json.loads(ap.read_text(encoding="utf-8")).get("recommendations", []):
             chk = Checker(r.get("facts", {}), evidence=r.get("evidence", []) + [r.get("why", "")[:0]])
             p = chk.check(r.get("why", ""))
             items.append({"id": r.get("id"), "kind": "advisor recommendation", "wording": "deterministic",
                           "passed": not p, "problems": p})
-    ins = state.get("insights_verification") or (json.loads(OUT.read_text()).get("insights") if OUT.exists() else None)
+    ins = state.get("insights_verification") or (json.loads(OUT.read_text(encoding="utf-8")).get("insights") if OUT.exists() else None)
     out = {"checked": len(items), "passed": sum(i["passed"] for i in items),
            "failed": [i for i in items if not i["passed"]], "items": items,
            "rules": ["numbers come from the facts", "timestamps come from the facts",
                      "no 'confirmed incident' without that status", "quotes come from evidence lines",
                      "a finding names only its own service"],
            "insights": ins}
-    OUT.write_text(json.dumps(out, indent=2, default=str))
+    OUT.write_text(json.dumps(out, indent=2, default=str), encoding="utf-8")
     state["verification_path"] = str(OUT)
     state["verification_summary"] = {"checked": out["checked"], "passed": out["passed"]}
     print(f"  {out['passed']}/{out['checked']} statements passed (findings and recommendations)")
@@ -221,11 +221,11 @@ def record_insights(engine: str, removed: list[dict], kept_chars: int) -> dict:
     """Store the result of checking LLM insights (called by the Insights Agent) in verification.json."""
     info = {"engine": engine, "sentences_removed": len(removed), "removed": removed, "kept_chars": kept_chars}
     try:
-        cur = json.loads(OUT.read_text()) if OUT.exists() else {}
+        cur = json.loads(OUT.read_text(encoding="utf-8")) if OUT.exists() else {}
     except Exception:
         cur = {}
     cur["insights"] = info
-    OUT.write_text(json.dumps(cur, indent=2, default=str))
+    OUT.write_text(json.dumps(cur, indent=2, default=str), encoding="utf-8")
     return info
 
 

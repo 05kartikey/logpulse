@@ -16,7 +16,7 @@ FIX = ROOT / "tests" / "fixtures"
 
 
 def fixture(name):
-    return json.loads((FIX / name).read_text())
+    return json.loads((FIX / name).read_text(encoding="utf-8"))
 
 
 # ---------------------------------------------------------------- Person 1: Correlation
@@ -165,3 +165,13 @@ def test_metric_question_answers_from_resources():
                                       "label": "vCPUs used (% of total)", "latest_pct": 6.2, "peak_pct": 6.2, "status": "ok"}]
     r = answer("why is CPU high?", use_llm=False, F=F)
     assert "metric" in r["scope"]["intents"] and "6.2%" in r["answer"] and "not high" in r["answer"]
+
+
+def test_pairwise_score_related_and_recurrence():
+    from agents.correlation import correlate_pair
+    a = {"id": "A", "start": "2026-01-01 10:00:00", "end": "2026-01-01 10:01:00", "service": "nova-compute",
+         "source": "x", "template_ids": ["E1", "E2"], "error_codes": ["HTTP 503"], "request_ids": ["r1"], "entity_id": None}
+    b = dict(a, id="B", start="2026-01-01 10:01:30", end="2026-01-01 10:02:00")
+    c = dict(a, id="C", start="2026-01-02 10:00:00", end="2026-01-02 10:01:00", request_ids=["r9"])
+    assert correlate_pair(a, b)["relationship"] == "incident" and correlate_pair(a, b)["score"] >= 0.6
+    assert correlate_pair(a, c)["relationship"] == "recurrence"          # same event types, a day apart

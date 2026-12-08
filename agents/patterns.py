@@ -110,7 +110,7 @@ def run(state: dict | None = None) -> dict:
         "bursts": _records(bursts, ["template_id", "template", "hour", "count", "typical_per_hour"], 30),
         "new_problem_types": _records(problem_new, cols + ["related_types"], 30),
     }
-    OUT.write_text(json.dumps(out, indent=2, default=str))
+    OUT.write_text(json.dumps(out, indent=2, default=str), encoding="utf-8")
     state["patterns_path"] = str(OUT)
     state["patterns_summary"] = {"templates": out["templates"], "rare": int(stats["is_rare"].sum()),
                                  "new": int(stats["is_new"].sum()), "unseen_in_normal": int(stats["unseen_in_normal"].sum()),

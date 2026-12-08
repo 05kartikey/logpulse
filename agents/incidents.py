@@ -131,7 +131,7 @@ IMMEDIATE = {
 def _load_json(name: str):
     p = PROC / name
     try:
-        return json.loads(p.read_text()) if p.exists() else None
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
     except Exception:
         return None
 
@@ -310,7 +310,7 @@ def run(state: dict | None = None) -> dict:
                "low": sum(f["severity"] == "Low" for f in findings),
                "categories": pd.Series([f["category"] for f in findings], dtype=object).value_counts().to_dict()}
     OUT.write_text(json.dumps({"summary": summary, "rules": {"high": HIGH, "medium": MEDIUM},
-                               "findings": findings}, indent=2, default=str))
+                               "findings": findings}, indent=2, default=str), encoding="utf-8")
     state["findings_path"] = str(OUT)
     state["findings_summary"] = summary
     print(f"  {summary}")

@@ -125,7 +125,7 @@ def run_agent(name: str, state: dict, trace: list | None = None) -> dict:
 def write_trace(trace: list) -> None:
     try:
         PROCESSED.mkdir(parents=True, exist_ok=True)
-        TRACE.write_text(json.dumps(trace, indent=2, default=str))
+        TRACE.write_text(json.dumps(trace, indent=2, default=str), encoding="utf-8")
     except Exception:
         pass
 

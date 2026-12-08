@@ -71,7 +71,7 @@ def get_windows():
 @st.cache_data
 def get_json(path):
     p = Path(path)
-    return json.loads(p.read_text()) if p.exists() else None
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
 
 try:
@@ -512,6 +512,14 @@ with tab_corr:
             if deps:
                 st.caption("Calls between services seen in the data (request IDs): " +
                            " · ".join(f"{d['from']} → {d['to']} ({d['requests']:,} requests)" for d in deps))
+            if correlation.get("pairs"):
+                with st.expander(f"Pairwise correlation scores ({sum(p['related'] for p in correlation['pairs'])} related "
+                                 f"pairs, {sum(p['recurring'] for p in correlation['pairs'])} recurrences)"):
+                    st.caption("Score = 30% time proximity + 20% shared services + 25% shared event types + 15% shared "
+                               "error codes + 10% shared request IDs / same VM; related at ≥ 0.60 with supporting evidence.")
+                    PP = pd.DataFrame(correlation["pairs"])
+                    PP["reasons"] = PP["reasons"].map(", ".join)
+                    st.dataframe(PP[["from", "to", "relationship", "score", "reasons"]], width="stretch", hide_index=True)
             if correlation.get("recurring"):
                 st.markdown("#### Recurring problems (same root-cause event type or error codes)")
                 R = pd.DataFrame(correlation["recurring"])
@@ -857,4 +865,4 @@ with tab_ins:
         elif out.get("insights_engine") != "offline":
             st.caption("Evidence check: every sentence matches the analysis results.")
     elif saved.exists():
-        st.markdown(saved.read_text())
+        st.markdown(saved.read_text(encoding="utf-8"))

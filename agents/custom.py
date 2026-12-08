@@ -65,7 +65,7 @@ PRESETS = {
 # ------------------------------------------------------------------ spec storage
 def load_specs() -> list[dict]:
     try:
-        return json.loads(SPECS.read_text()) if SPECS.exists() else []
+        return json.loads(SPECS.read_text(encoding="utf-8")) if SPECS.exists() else []
     except Exception:
         return []
 
@@ -74,11 +74,11 @@ def save_spec(spec: dict) -> None:
     specs = [s for s in load_specs() if s.get("name") != spec.get("name")]
     specs.append({**DEFAULT, **spec})
     SPECS.parent.mkdir(parents=True, exist_ok=True)
-    SPECS.write_text(json.dumps(specs, indent=2))
+    SPECS.write_text(json.dumps(specs, indent=2), encoding="utf-8")
 
 
 def delete_spec(name: str) -> None:
-    SPECS.write_text(json.dumps([s for s in load_specs() if s.get("name") != name], indent=2))
+    SPECS.write_text(json.dumps([s for s in load_specs() if s.get("name") != name], indent=2), encoding="utf-8")
 
 
 def describe(s: dict) -> str:
@@ -264,7 +264,7 @@ def run(state: dict | None = None) -> dict:
                         "matched_lines": r["matched_lines"], "note": r["note"], "episodes": r["episodes"]})
         except Exception as e:  # one bad definition must not stop the others
             out.append({"metric": spec.get("name"), "error": str(e), "episodes": []})
-    OUT.write_text(json.dumps(out, indent=2, default=str))
+    OUT.write_text(json.dumps(out, indent=2, default=str), encoding="utf-8")
     for m in out:
         print(f"{m['metric']}: {len(m['episodes'])} anomalies" + (f" ({m['error']})" if m.get("error") else ""))
     state["custom_anomalies_path"] = str(OUT)

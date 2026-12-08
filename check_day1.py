@@ -29,7 +29,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 def j(name: str):
     p = PROCESSED / name
-    return json.loads(p.read_text()) if p.exists() else None
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
 
 def main() -> int:

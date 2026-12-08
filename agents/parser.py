@@ -225,7 +225,7 @@ def json_to_text(line: str):
 
 
 def parse_file(path: Path, miner: TemplateMiner):
-    lines = path.read_text(errors="replace").splitlines()
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     is_json = sum(l.lstrip().startswith("{") for l in lines[:100]) > 50
     if is_json:
         return parse_json_file(path, lines, miner)
@@ -361,7 +361,7 @@ def load_label_ids(folders) -> set[str]:
     ids = set()
     for folder in folders:
         for f in list(folder.glob("anomaly_label*.txt")) + list(folder.glob("*label*.csv")):
-            text = f.read_text(errors="replace")
+            text = f.read_text(encoding="utf-8", errors="replace")
             if f.suffix == ".csv":
                 df = pd.read_csv(f)
                 if df.shape[1] >= 2:

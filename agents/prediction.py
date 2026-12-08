@@ -48,7 +48,7 @@ FEATURES = {"n_early": "early events", "early_span_s": "time for the first event
 def _load_json(name):
     p = PROC / name
     try:
-        return json.loads(p.read_text()) if p.exists() else None
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
     except Exception:
         return None
 
@@ -337,7 +337,7 @@ def run(state: dict | None = None) -> dict:
                 "note": "Prediction uses only each entity's first events; labels are used only for this check."}
     else:
         out["note"] = "No entity IDs with enough events in this dataset – only service-level risk is predicted."
-    OUT.write_text(json.dumps(out, indent=2, default=str))
+    OUT.write_text(json.dumps(out, indent=2, default=str), encoding="utf-8")
     v = out.get("validation", {})
     state["predictions_path"] = str(OUT)
     state["prediction_summary"] = {"high": out.get("counts", {}).get("High", 0), "medium": out.get("counts", {}).get("Medium", 0),

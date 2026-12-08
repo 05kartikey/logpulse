@@ -126,7 +126,7 @@ def run(state: dict | None = None) -> dict:
            "rules": {"trend_buckets": TREND_BUCKETS, "baseline_buckets": BASELINE_BUCKETS, "min_r2": MIN_R2,
                      "min_rise_vs_normal": REL_RISE, "min_level_vs_normal": REL_LEVEL},
            "trends": trends[:100]}
-    OUT.write_text(json.dumps(out, indent=2, default=str))
+    OUT.write_text(json.dumps(out, indent=2, default=str), encoding="utf-8")
     state["trends_path"] = str(OUT)
     state["trends_summary"] = {"rising": len(trends), "bucket_minutes": sorted(sizes),
                                "services": sorted({t["service"] for t in trends})}

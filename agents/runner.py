@@ -63,13 +63,13 @@ def _existing(path: str):
 
 def cached(ds: dict) -> dict | None:
     meta = CACHE / ds["id"] / "run.json"
-    return json.loads(meta.read_text()) if meta.exists() else None
+    return json.loads(meta.read_text(encoding="utf-8")) if meta.exists() else None
 
 
 def activate(ds: dict) -> dict:
     """Make a cached dataset the active one (copy its files into data/processed/)."""
     src = CACHE / ds["id"]
-    meta = json.loads((src / "run.json").read_text())
+    meta = json.loads((src / "run.json").read_text(encoding="utf-8"))
     for f in src.iterdir():
         if f.name != "run.json":
             shutil.copy2(f, PROCESSED / f.name)
@@ -78,7 +78,7 @@ def activate(ds: dict) -> dict:
         p = PROCESSED / stale
         if p.exists() and not (src / stale).exists():
             p.unlink()
-    CURRENT.write_text(json.dumps({"id": ds["id"], "name": ds["name"]}))
+    CURRENT.write_text(json.dumps({"id": ds["id"], "name": ds["name"]}), encoding="utf-8")
     return meta
 
 
@@ -105,13 +105,13 @@ def analyse(ds: dict, names: list[str] | None = None) -> dict:
     meta = {"name": ds["name"], "path": ds["path"], "seconds": round(time.time() - t0, 1),
             "parser_stats": state.get("parser_stats", {}), "anomaly_summary": state.get("anomaly_summary", {}),
             "agents": {t["agent"]: t["status"] for t in state.get("trace", [])}}
-    (dst / "run.json").write_text(json.dumps(meta, indent=2, default=str))
-    CURRENT.write_text(json.dumps({"id": ds["id"], "name": ds["name"]}))
+    (dst / "run.json").write_text(json.dumps(meta, indent=2, default=str), encoding="utf-8")
+    CURRENT.write_text(json.dumps({"id": ds["id"], "name": ds["name"]}), encoding="utf-8")
     return meta
 
 
 def current() -> dict | None:
-    return json.loads(CURRENT.read_text()) if CURRENT.exists() else None
+    return json.loads(CURRENT.read_text(encoding="utf-8")) if CURRENT.exists() else None
 
 
 def raw_preview(path: str, n: int = 5) -> list[str]:
@@ -121,5 +121,5 @@ def raw_preview(path: str, n: int = 5) -> list[str]:
         p = files[0] if files else None
     if not p:
         return []
-    with open(p, errors="replace") as fh:
+    with open(p, encoding="utf-8", errors="replace") as fh:
         return [next(fh, "").rstrip("\n") for _ in range(n)]

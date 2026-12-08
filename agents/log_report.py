@@ -218,15 +218,15 @@ def run(state: dict | None = None) -> dict:
     logs = load_df(PATHS["logs"])
     windows = load_df(PATHS["windows"])
     windows["window_start"] = pd.to_datetime(windows["window_start"])
-    summary = json.loads(Path(PATHS["summary"]).read_text()) if Path(PATHS["summary"]).exists() else {}
+    summary = json.loads(Path(PATHS["summary"]).read_text(encoding="utf-8")) if Path(PATHS["summary"]).exists() else {}
     ap = PROCESSED / "anomalies.json"
-    anomalies = json.loads(ap.read_text()) if ap.exists() else None
+    anomalies = json.loads(ap.read_text(encoding="utf-8")) if ap.exists() else None
     def _opt(name):
         p = PROCESSED / name
-        return json.loads(p.read_text()) if p.exists() else None
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
     rep = build_report(logs, windows, summary, anomalies, _opt("findings.json"), _opt("patterns.json"), _opt("trends.json"))
-    OUT_JSON.write_text(json.dumps(rep, indent=2, default=str))
-    OUT_MD.write_text(to_markdown(rep))
+    OUT_JSON.write_text(json.dumps(rep, indent=2, default=str), encoding="utf-8")
+    OUT_MD.write_text(to_markdown(rep), encoding="utf-8")
     print(rep["headline"])
     state["log_report_path"] = str(OUT_JSON)
     state["log_report_headline"] = rep["headline"]
