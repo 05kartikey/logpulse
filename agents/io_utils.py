@@ -12,6 +12,12 @@ PATHS = {
     "windows": str(PROCESSED / "windows.parquet"),
     "instances": str(PROCESSED / "instance_features.parquet"),
     "summary": str(PROCESSED / "summary.json"),
+    "findings": str(PROCESSED / "findings.json"),
+    "correlation": str(PROCESSED / "correlation.json"),
+    "predictions": str(PROCESSED / "predictions.json"),
+    "advisor": str(PROCESSED / "advisor.json"),
+    "verification": str(PROCESSED / "verification.json"),
+    "trace": str(PROCESSED / "trace.json"),
 }
 
 

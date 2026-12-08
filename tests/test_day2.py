@@ -203,3 +203,87 @@ def test_hosts_and_evidence_questions():
     assert "node-7" in answer("which hosts are affected?", use_llm=False, F=F)["answer"]
     r = answer("what evidence supports the prediction for VM abc12345?", use_llm=False, F=F)
     assert "Predicted (estimate" in r["answer"] and "34.6" in r["answer"]
+
+
+# ---------------------------------------------------------------- Person 4: fixtures, runner, pipeline & schema
+def test_prediction_fixture_drives_forecast_and_service_risk():
+    from agents.prediction import forecast_series, service_risk
+
+    data = fixture("prediction_inputs.json")
+    s = data["series"]["nova-compute:problem_lines"]
+    idx = pd.date_range("2026-01-01 12:00:00", periods=len(s["values"]), freq=f"{data['bucket_minutes']}min")
+    fc = forecast_series(pd.Series(s["values"], index=idx, dtype=float), s["threshold"], data["bucket_minutes"],
+                         horizon_h=data["horizon_h"])
+    assert fc["status"] == "will cross within horizon" and fc["eta_hours"] is not None
+
+    logs = pd.DataFrame({
+        "service": data["services"],
+        "timestamp": pd.to_datetime(["2026-01-01 14:45:00"] * len(data["services"])),
+    })
+    fc_row = {"service": "nova-compute", "label": "warning + error lines", **fc}
+    risk = {r["service"]: r for r in service_risk(
+        logs, [], data["trends"], data["new_problem_types"], [fc_row],
+        data["pre_alert_windows"], data["correlation_recurring"],
+    )}
+    assert risk["nova-compute"]["risk"] == "High" and risk["nova-compute"]["points"] >= 50
+    assert risk["nova-api"]["risk"] == "Low"
+
+
+def test_run_pipeline_graph_matches_supervisor_agents():
+    import run_pipeline
+    from agents.supervisor import AGENTS
+
+    assert run_pipeline.NODES == [n for n, _, _ in AGENTS]
+    graph = run_pipeline.build_graph([])
+    assert graph is not None
+
+
+def test_schema_status_and_day2_outputs_fixture():
+    from agents.schema import CONTRACT, FIELDS, status
+
+    st = status()
+    assert set(st) == set(CONTRACT)
+    bundle = fixture("day2_outputs.json")
+    for fname in ("correlation.json", "predictions.json", "advisor.json"):
+        key = fname.replace(".json", "")
+        assert key in bundle and FIELDS[fname]
+    assert bundle["correlation"]["incidents"][0]["incident_id"] == "INC-01"
+    assert bundle["predictions"]["service_risk"][0]["service"] == "nova-compute"
+    assert bundle["advisor"]["recommendations"][0]["id"] == "R-01"
+    assert bundle["advisor"]["recommendations"][0]["requires_human_approval"] is True
+
+
+def test_runner_activate_restores_and_cleans_day2_outputs():
+    import shutil
+    import tempfile
+    from agents import runner
+
+    tmp = Path(tempfile.mkdtemp())
+    orig_cache, orig_proc, orig_cur = runner.CACHE, runner.PROCESSED, runner.CURRENT
+    try:
+        runner.CACHE = tmp / "cache"
+        runner.PROCESSED = tmp / "processed"
+        runner.CURRENT = runner.PROCESSED / "current.json"
+        runner.PROCESSED.mkdir(parents=True)
+
+        ds1 = {"id": "ds_one", "name": "Dataset One"}
+        ds2 = {"id": "ds_two", "name": "Dataset Two"}
+        (runner.CACHE / ds1["id"]).mkdir(parents=True)
+        (runner.CACHE / ds2["id"]).mkdir(parents=True)
+        (runner.CACHE / ds1["id"] / "run.json").write_text(json.dumps({"name": ds1["name"], "seconds": 1.0}), encoding="utf-8")
+        (runner.CACHE / ds2["id"] / "run.json").write_text(json.dumps({"name": ds2["name"], "seconds": 1.0}), encoding="utf-8")
+        for fname in ("correlation.json", "predictions.json", "advisor.json"):
+            (runner.CACHE / ds1["id"] / fname).write_text(json.dumps({"from": "ds1"}), encoding="utf-8")
+
+        runner.activate(ds1)
+        assert json.loads((runner.PROCESSED / "correlation.json").read_text(encoding="utf-8")) == {"from": "ds1"}
+        assert json.loads(runner.CURRENT.read_text(encoding="utf-8"))["id"] == "ds_one"
+
+        runner.activate(ds2)
+        assert not (runner.PROCESSED / "correlation.json").exists()
+        assert not (runner.PROCESSED / "predictions.json").exists()
+        assert not (runner.PROCESSED / "advisor.json").exists()
+        assert json.loads(runner.CURRENT.read_text(encoding="utf-8"))["id"] == "ds_two"
+    finally:
+        runner.CACHE, runner.PROCESSED, runner.CURRENT = orig_cache, orig_proc, orig_cur
+        shutil.rmtree(tmp, ignore_errors=True)

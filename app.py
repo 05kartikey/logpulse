@@ -51,6 +51,9 @@ if c2.button(analyse_label, type="primary", width="stretch"):
 cur = runner.current()
 if not cur or cur["id"] != ds["id"]:
     st.sidebar.info("Click Load or Analyse to show this dataset.")
+if st.sidebar.button("Refresh results", width="stretch", help="Reload files from data/processed/ after a CLI run"):
+    st.cache_data.clear()
+    st.rerun()
 
 
 # ------------------------------------------------------------------ data loading
@@ -116,6 +119,8 @@ services = sorted(logs["service"].astype(str).unique())
 pick_svc = st.sidebar.multiselect("Service", services, default=services)
 L = logs[logs["source"].astype(str).isin(pick_src) & logs["service"].astype(str).isin(pick_svc)]
 W = windows[windows["source"].astype(str).isin(pick_src) & windows["service"].astype(str).isin(pick_svc)]
+svc_filtered = set(pick_svc) != set(services)
+src_filtered = set(pick_src) != set(sources)
 if L.empty:
     st.warning("No rows match the filters.")
     st.stop()
@@ -157,6 +162,19 @@ with tab_agents:
             st.info("No agent trace for this dataset yet – click Re-analyse in the sidebar to run all agents.")
             st.dataframe(pd.DataFrame([{"agent": n, "role": r} for n, r, _ in AGENTS]), width="stretch", hide_index=True)
         st.markdown("**Flow:** " + " → ".join(n for n, _, _ in AGENTS) + " → dashboard")
+        with st.expander("Data contract status (agents/schema.py)"):
+            from agents.schema import CONTRACT, status as schema_status
+            st_rows = []
+            for ag_name, files_ok in schema_status().items():
+                if not files_ok:
+                    continue
+                st_rows.append({
+                    "agent": ag_name,
+                    "outputs ready": "yes" if all(files_ok.values()) else "partial / missing",
+                    "files": ", ".join(f"{fn} ({'ok' if ok else 'missing'})" for fn, ok in files_ok.items()),
+                    "state keys": ", ".join(CONTRACT[ag_name]["state"]),
+                })
+            st.dataframe(pd.DataFrame(st_rows), width="stretch", hide_index=True)
     except Exception as e:
         section_failed("Agents", e)
 
@@ -498,18 +516,25 @@ with tab_corr:
     try:
         st.subheader("Correlation Agent – incidents across services")
         st.caption("Findings that start close together are grouped into one incident. Request IDs and VM IDs link the "
-                   "events across nova-api → nova-compute into one timeline; the earliest warning/error line is the "
+                   "events across services into one timeline; the earliest warning/error line is the "
                    "root-cause candidate and its service the origin.")
         I = correlation.get("incidents", [])
+        rec_list = correlation.get("recurring", [])
+        if svc_filtered and I:
+            picked = set(pick_svc)
+            I = [inc for inc in I if picked & set(inc.get("services") or [])]
+            rec_list = [r for r in rec_list if picked & set(r.get("services") or [])]
+            st.caption(f"Filtered by sidebar services ({', '.join(pick_svc)}).")
         if not I:
-            st.info("No correlation results yet – click Re-analyse in the sidebar.")
+            st.info("No correlation results match the current selection – click Re-analyse in the sidebar or adjust filters.")
         else:
             sm = correlation.get("summary", {})
-            c = st.columns(3)
-            c[0].metric("Incidents", sm.get("incidents", len(I)))
-            c[1].metric("Spanning 2+ services", sm.get("cross_service", 0))
-            c[2].metric("Events linked", f"{sm.get('events_linked', 0):,}")
-            deps = (correlation.get("summary") or {}).get("observed_dependencies") or []
+            c = st.columns(4)
+            c[0].metric("Incidents", len(I) if svc_filtered else sm.get("incidents", len(I)))
+            c[1].metric("Spanning 2+ services", sum(bool(inc.get("cross_service")) for inc in I))
+            c[2].metric("Recurring problems", len(rec_list))
+            c[3].metric("Events linked", f"{sum(int(inc.get('events_linked', 0)) for inc in I):,}")
+            deps = sm.get("observed_dependencies") or []
             if deps:
                 st.caption("Calls between services seen in the data (request IDs): " +
                            " · ".join(f"{d['from']} → {d['to']} ({d['requests']:,} requests)" for d in deps))
@@ -521,9 +546,9 @@ with tab_corr:
                     PP = pd.DataFrame(correlation["pairs"])
                     PP["reasons"] = PP["reasons"].map(", ".join)
                     st.dataframe(PP[["from", "to", "relationship", "score", "reasons"]], width="stretch", hide_index=True)
-            if correlation.get("recurring"):
+            if rec_list:
                 st.markdown("#### Recurring problems (same root-cause event type or error codes)")
-                R = pd.DataFrame(correlation["recurring"])
+                R = pd.DataFrame(rec_list)
                 R["incidents"] = R["incidents"].map(", ".join)
                 R["origin"] = R.get("origin_services", R["services"]).map(lambda x: ", ".join(x) if isinstance(x, list) else x)
                 R["error_codes"] = R["error_codes"].map(lambda x: ", ".join(x) or "–")
@@ -533,10 +558,15 @@ with tab_corr:
             ID = pd.DataFrame(I)
             ID["root cause candidate"] = ID["root_cause_candidate"].map(lambda r: (r or {}).get("event", ""))
             ID["chain"] = ID["service_chain"].map(lambda x: " → ".join(x))
+            if len(ID) >= 2 and ID["origin_service"].notna().any():
+                st.caption("Linked events by origin service")
+                st.bar_chart(ID.assign(origin=ID["origin_service"].fillna("unknown"))
+                             .groupby("origin")["events_linked"].sum())
             st.dataframe(ID[["incident_id", "severity", "status", "start", "origin_service", "chain", "requests_linked",
                              "root cause candidate"]], width="stretch", hide_index=True)
             for inc in I[:20]:
-                with st.expander(f"{inc['incident_id']} · {inc['severity']} · {inc['title']} · origin: {inc['origin_service']}"):
+                origin_lbl = inc.get("origin_service") or "–"
+                with st.expander(f"{inc['incident_id']} · {inc['severity']} · {inc['title']} · origin: {origin_lbl}"):
                     rc = inc.get("root_cause_candidate") or {}
                     rc_label = "Root-cause candidate" if inc.get("root_is_problem_line", True) else \
                         "First related event (no warning/error line)"
@@ -578,11 +608,41 @@ with tab_corr:
 with tab_pred:
     try:
         st.subheader("Prediction Agent – which VMs are likely to fail, and why")
-        st.caption(predictions.get("method", "") + ". Only each VM's first events are used, so the risk is known "
+        st.caption(predictions.get("method", "") + ". Only each entity's first events are used, so the risk is known "
                    "before its lifecycle is over. Labels are used only to check the result.")
         if not predictions:
             st.info("No predictions yet – click Re-analyse in the sidebar.")
         else:
+            picked_svc = set(pick_svc)
+            picked_src = set(pick_src)
+            sr_rows = predictions.get("service_risk", [])
+            rs_rows = [r for r in predictions.get("resources", []) if "metric" in r]
+            fc_rows = predictions.get("forecasts", [])
+            ent_rows = predictions.get("entities", [])
+            pa = predictions.get("pre_alert_windows") or {}
+            if svc_filtered:
+                sr_rows = [r for r in sr_rows if r.get("service") in picked_svc]
+                rs_rows = [r for r in rs_rows if not r.get("service") or r.get("service") in picked_svc]
+                fc_rows = [r for r in fc_rows if r.get("service") in picked_svc]
+                ent_rows = [r for r in ent_rows if picked_svc & set(str(r.get("services", "")).split(", "))]
+                pa = {k: v for k, v in pa.items() if k in picked_svc}
+            if src_filtered:
+                rs_rows = [r for r in rs_rows if str(r.get("source")) in picked_src]
+                fc_rows = [r for r in fc_rows if str(r.get("source")) in picked_src]
+                ent_rows = [r for r in ent_rows if str(r.get("source")) in picked_src]
+            if svc_filtered or src_filtered:
+                st.caption(f"Filtered by sidebar selection ({', '.join(pick_svc)}).")
+
+            alert_statuses = ("above threshold now", "will cross within horizon")
+            cnt = predictions.get("counts", {})
+            kc = st.columns(4)
+            kc[0].metric("High-risk services", sum(1 for r in sr_rows if r.get("risk") == "High"))
+            kc[1].metric("Forecast alerts", sum(1 for r in fc_rows if r.get("status") in alert_statuses))
+            kc[2].metric("High-risk entities",
+                         sum(1 for r in ent_rows if r.get("risk") == "High") if (svc_filtered or src_filtered) else cnt.get("High", 0))
+            kc[3].metric("Medium-risk entities",
+                         sum(1 for r in ent_rows if r.get("risk") == "Medium") if (svc_filtered or src_filtered) else cnt.get("Medium", 0))
+
             v = predictions.get("validation") or {}
             if v:
                 c = st.columns(4)
@@ -592,17 +652,29 @@ with tab_pred:
                 c[3].metric("Failure ranks", ", ".join(map(str, v.get("failure_ranks", []))))
                 st.caption(f"Checked on {v['evaluated_on']}. {v.get('note', '')}")
             st.markdown("#### Risk per service (next period)")
-            SR = pd.DataFrame(predictions.get("service_risk", []))
+            SR = pd.DataFrame(sr_rows)
             if len(SR):
+                import altair as alt
+
+                risk_chart = (alt.Chart(SR)
+                              .mark_bar()
+                              .encode(x=alt.X("points:Q", title="Risk points (0–100)", scale=alt.Scale(domain=[0, 100])),
+                                      y=alt.Y("service:N", sort="-x", title="Service"),
+                                      color=alt.Color("risk:N", title="Risk",
+                                                      scale=alt.Scale(domain=["High", "Medium", "Low"],
+                                                                      range=["#e74c3c", "#f39c12", "#2ecc71"])),
+                                      tooltip=["service", "risk", "points", "findings"])
+                              .properties(height=max(140, min(320, 32 * len(SR)))))
+                st.altair_chart(risk_chart, width="stretch")
                 SR["why"] = SR["why"].map(lambda w: "; ".join(w))
                 st.dataframe(SR[["service", "risk", "points", "why", "findings"]], width="stretch", hide_index=True)
-            RS = pd.DataFrame([r for r in predictions.get("resources", []) if "metric" in r])
+            RS = pd.DataFrame(rs_rows)
             if len(RS):
                 st.markdown("#### Resource saturation (from the hosts' resource reports)")
                 st.dataframe(RS[["host", "source", "label", "latest_pct", "peak_pct", "status", "reports", "last_report"]],
                              width="stretch", hide_index=True)
                 st.caption("Saturated = 85% or more of capacity; over 100% = overcommitted.")
-            FC = pd.DataFrame(predictions.get("forecasts", []))
+            FC = pd.DataFrame(fc_rows)
             if len(FC):
                 st.markdown("#### Forecast per service and metric")
                 st.caption("Straight line fitted to the last 12 buckets; threshold = normal level + 3 robust sigmas; "
@@ -615,21 +687,20 @@ with tab_pred:
                                      "slope_per_hour", "eta_hours", "r2"]], width="stretch", hide_index=True)
                 else:
                     st.caption("All metrics are stable or falling.")
-            if predictions.get("pre_alert_windows"):
-                pa = predictions["pre_alert_windows"]
+            if pa:
                 st.caption("Early-warning windows (strongest signal 2-3σ, just below the alert line): " +
                            " · ".join(f"{k}: {v['total']} in total, {v['last_hour']} in the last hour" for k, v in pa.items()))
-            E = pd.DataFrame(predictions.get("entities", []))
+            E = pd.DataFrame(ent_rows)
             if len(E):
-                st.markdown("#### High and medium risk VMs")
-                cnt = predictions.get("counts", {})
+                st.markdown("#### High and medium risk entities")
                 st.caption(f"High {cnt.get('High', 0)} · Medium {cnt.get('Medium', 0)} · Low {cnt.get('Low', 0)} "
-                           "(High = above the 99th percentile of normal VMs, Medium = above the 95th)")
-                only_test = st.checkbox("Only VMs outside the training runs", value=True)
+                           "(High = above the 99th percentile of normal entities, Medium = above the 95th)")
+                only_test = st.checkbox("Only entities outside the training runs", value=True)
                 if only_test and "in_training" in E:
                     E = E[~E["in_training"]]
-                st.dataframe(E[["entity_id", "risk", "risk_pct", "reason", "predicted_at", "lead_time_s",
-                                "early_events", "total_events"]].head(100), width="stretch", hide_index=True)
+                cols = [c for c in ["entity_id", "services", "risk", "risk_pct", "reason", "predicted_at",
+                                    "lead_time_s", "early_events", "total_events"] if c in E]
+                st.dataframe(E[cols].head(100), width="stretch", hide_index=True)
             elif predictions.get("note"):
                 st.info(predictions["note"])
     except Exception as e:
@@ -643,14 +714,20 @@ with tab_adv:
                    "if an LLM rewords them, every sentence is checked by the Evidence Verification Agent and anything "
                    "not in the facts is removed.")
         recs = advisor_out.get("recommendations", [])
+        if svc_filtered and recs:
+            picked = set(pick_svc)
+            recs = [r for r in recs if any(s in json.dumps(r, default=str) for s in picked)]
+            st.caption(f"Filtered by sidebar services ({', '.join(pick_svc)}).")
         if not recs:
-            st.info("No recommendations yet – click Re-analyse in the sidebar.")
+            st.info("No recommendations match the current selection – click Re-analyse in the sidebar or adjust filters.")
         else:
             sm = advisor_out.get("summary", {})
-            c = st.columns(3)
-            c[0].metric("Act now (P1)", sm.get("p1", 0))
-            c[1].metric("Act today (P2)", sm.get("p2", 0))
-            c[2].metric("Watch (P3)", sm.get("p3", 0))
+            vs = verification or {}
+            c = st.columns(4)
+            c[0].metric("Act now (P1)", sum(1 for r in recs if r.get("priority") == "P1") if svc_filtered else sm.get("p1", 0))
+            c[1].metric("Act today (P2)", sum(1 for r in recs if r.get("priority") == "P2") if svc_filtered else sm.get("p2", 0))
+            c[2].metric("Watch (P3)", sum(1 for r in recs if r.get("priority") == "P3") if svc_filtered else sm.get("p3", 0))
+            c[3].metric("Evidence check", f"{vs.get('passed', 0)}/{vs.get('checked', 0)}" if vs else "–")
             n_appr = sum(bool(r.get("requires_human_approval")) for r in recs)
             if n_appr:
                 st.caption(f"⚠ {n_appr} next best action(s) change a running system (restart, clean up, reset, scale …) "
@@ -690,21 +767,30 @@ with tab_adv:
                     for line in r.get("evidence") or []:
                         st.code(str(line), language=None)
         st.markdown("#### Ask the Advisor")
-        st.caption("Examples: why did VM 544fd51c fail? · what should I do about INC-05? · which service is at risk? · "
-                   "what keeps happening? · what should I fix first?")
+        quick_qs = ["What should I fix first?", "Which service is at risk?", "What keeps happening?"]
+        if correlation.get("incidents"):
+            quick_qs.append(f"What should I do about {correlation['incidents'][0]['incident_id']}?")
+        qcols = st.columns(len(quick_qs))
+        clicked_q = None
+        for idx_q, (col_q, qq) in enumerate(zip(qcols, quick_qs)):
+            if col_q.button(qq, key=f"adv_quick_{idx_q}", width="stretch"):
+                clicked_q = qq
+                st.session_state["advisor_q"] = qq
         q = st.text_input("Question", key="advisor_q", placeholder="why did VM 544fd51c fail?")
         modes = ["Agent – the LLM chooses which tools to call (Groq)", "Single answer – LLM words the facts",
                  "Facts only – no LLM"]
         mode = st.radio("Mode", modes, index=0, horizontal=True)
         st.caption("More examples: why is CPU high? · is disk full on nova-compute? · which hosts are affected? · "
                    "what evidence supports the prediction for VM a445709b?")
-        if st.button("Ask", type="primary") and q.strip():
+        ask_clicked = st.button("Ask", type="primary")
+        run_q = clicked_q or (q.strip() if ask_clicked and q.strip() else None)
+        if run_q:
             from agents import advisor
             with st.spinner("The Advisor is looking up the facts ..."):
                 if mode == modes[0]:
-                    res = advisor.agent_answer(q)
+                    res = advisor.agent_answer(run_q)
                 else:
-                    res = advisor.answer(q, use_llm=mode == modes[1])
+                    res = advisor.answer(run_q, use_llm=mode == modes[1])
             st.caption(f"Answered by: {res['engine']}")
             if res.get("tool_calls"):
                 st.caption("Tools the agent chose: " + " → ".join(
@@ -718,6 +804,11 @@ with tab_adv:
                 st.caption("LLM not used: " + " | ".join(res["llm_errors"]))
             with st.expander("Facts used for this answer"):
                 st.json(res["facts"], expanded=False)
+        elif advisor_out.get("sample_answers"):
+            with st.expander("Pre-computed grounded answers"):
+                for sa in advisor_out["sample_answers"]:
+                    st.markdown(f"**{sa['question']}**")
+                    st.markdown(sa["answer"])
     except Exception as e:
         section_failed("Advisor", e)
 

@@ -89,15 +89,18 @@ def run(state: dict | None = None) -> dict:
     cols = ["template_id", "template", "count", "services", "problem_share", "first_seen", "example"]
     problem_new = stats[stats["is_problem"] & (stats["is_new"] | stats["is_rare"] | stats["unseen_in_normal"])]
     problem_new = problem_new.sort_values(["first_seen", "count"], ascending=[True, False])
-    # lines of one multi-line error (e.g. a stack trace) start in the same second: keep one entry per event
-    key = problem_new["first_seen"].dt.floor("s").astype(str) + "|" + problem_new["services"]
-    related = key.map(key.value_counts())
-    # show the most telling line of each event (an error message, not a code line of the trace)
-    telling = problem_new["template"].astype(str).str.contains(INFORMATIVE, case=False, regex=True).astype(int)
-    code = problem_new["template"].astype(str).str.match(CODE_LINE).astype(int)
-    problem_new = problem_new.assign(related_types=related.values - 1, _rank=telling - code)
-    problem_new = (problem_new.assign(_key=key.values).sort_values(["_key", "_rank"], ascending=[True, False])
-                   .drop_duplicates("_key").sort_values("first_seen"))
+    if len(problem_new):
+        # lines of one multi-line error (e.g. a stack trace) start in the same second: keep one entry per event
+        key = problem_new["first_seen"].dt.floor("s").astype(str) + "|" + problem_new["services"]
+        related = key.map(key.value_counts()).astype(int)
+        # show the most telling line of each event (an error message, not a code line of the trace)
+        telling = problem_new["template"].astype(str).str.contains(INFORMATIVE, case=False, regex=True).astype(int)
+        code = problem_new["template"].astype(str).str.match(CODE_LINE).astype(int)
+        problem_new = problem_new.assign(related_types=related.values - 1, _rank=telling - code)
+        problem_new = (problem_new.assign(_key=key.values).sort_values(["_key", "_rank"], ascending=[True, False])
+                       .drop_duplicates("_key").sort_values("first_seen"))
+    else:
+        problem_new = problem_new.assign(related_types=pd.Series(dtype="int64"))
     out = {
         "templates": int(len(stats)),
         "has_normal_source": has_normal,

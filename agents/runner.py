@@ -104,6 +104,10 @@ def analyse(ds: dict, names: list[str] | None = None) -> dict:
             shutil.copy2(p, dst / extra)
     meta = {"name": ds["name"], "path": ds["path"], "seconds": round(time.time() - t0, 1),
             "parser_stats": state.get("parser_stats", {}), "anomaly_summary": state.get("anomaly_summary", {}),
+            "correlation_summary": state.get("correlation_summary", {}),
+            "prediction_summary": state.get("prediction_summary", {}),
+            "advisor_summary": state.get("advisor_summary", {}),
+            "verification_summary": state.get("verification_summary", {}),
             "agents": {t["agent"]: t["status"] for t in state.get("trace", [])}}
     (dst / "run.json").write_text(json.dumps(meta, indent=2, default=str), encoding="utf-8")
     CURRENT.write_text(json.dumps({"id": ds["id"], "name": ds["name"]}), encoding="utf-8")

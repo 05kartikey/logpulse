@@ -10,7 +10,8 @@ Run:  python run_pipeline.py                      (default: data/raw/openstack/)
 import json
 import sys
 
-from agents.supervisor import AGENTS, run_agent, write_trace
+from agents.io_utils import PROCESSED
+from agents.supervisor import AGENTS, OUTPUT_FILES, run_agent, write_trace
 
 NODES = [n for n, _, _ in AGENTS]
 
@@ -39,6 +40,8 @@ def build_graph(trace: list):
 
 
 def main():
+    for stale in OUTPUT_FILES:
+        (PROCESSED / stale).unlink(missing_ok=True)
     start = {"input": sys.argv[1]} if len(sys.argv) > 1 else {}
     trace: list = []
     try:
@@ -58,6 +61,10 @@ def main():
     print(json.dumps(state.get("parser_stats", {}), indent=2, default=str))
     if state.get("anomaly_summary"):
         print("\nAnomalies:", json.dumps(state["anomaly_summary"], indent=2, default=str))
+    for label, key in [("Correlation", "correlation_summary"), ("Prediction", "prediction_summary"),
+                       ("Advisor", "advisor_summary"), ("Verification", "verification_summary")]:
+        if state.get(key):
+            print(f"\n{label}:", json.dumps(state[key], indent=2, default=str))
     v = state.get("validation") or {}
     if v.get("entity_level"):
         print("\nValidation:", json.dumps({k: x for k, x in v["entity_level"].items() if k != "failures"}, indent=2))

@@ -1,0 +1,47 @@
+{
+  "services": ["nova-api", "nova-compute", "nova-scheduler"],
+  "horizon_h": 6,
+  "bucket_minutes": 15,
+  "series": {
+    "nova-compute:problem_lines": {
+      "threshold": 20.0,
+      "values": [4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16]
+    },
+    "nova-api:problem_lines": {
+      "threshold": 15.0,
+      "values": [3, 3, 2, 3, 4, 3, 3, 3, 2, 3, 3, 3]
+    }
+  },
+  "trends": [
+    {
+      "service": "nova-compute",
+      "label": "warning + error lines",
+      "start": "2026-01-01 12:00:00",
+      "end": "2026-01-01 14:45:00",
+      "r2": 0.99,
+      "reason": "warning + error lines rose steadily from 4 to 16"
+    }
+  ],
+  "new_problem_types": [
+    {
+      "first_seen": "2026-01-01 13:30:00",
+      "services": "nova-compute",
+      "template": "Disk info file is invalid: qemu-img failed",
+      "count": 3
+    }
+  ],
+  "pre_alert_windows": {
+    "nova-compute": {"total": 5, "last_hour": 4},
+    "nova-api": {"total": 1, "last_hour": 0},
+    "nova-scheduler": {"total": 0, "last_hour": 0}
+  },
+  "correlation_recurring": [
+    {
+      "signature": "event: Disk info file is invalid",
+      "label": "Disk info file is invalid",
+      "occurrences": 2,
+      "services": ["nova-compute"],
+      "origin_services": ["nova-compute"]
+    }
+  ]
+}

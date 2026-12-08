@@ -1,0 +1,168 @@
+{
+  "correlation": {
+    "summary": {
+      "incidents": 2,
+      "cross_service": 1,
+      "findings_grouped": 3,
+      "events_linked": 45,
+      "recurring_problems": 1,
+      "error_codes": ["HTTP 503", "InvalidDiskInfo"],
+      "observed_dependencies": [{"from": "nova-api", "to": "nova-compute", "requests": 12}]
+    },
+    "pairs": [
+      {"from": "F-01", "to": "F-02", "relationship": "incident", "score": 0.85, "related": true, "recurring": false, "reasons": ["same time window", "same VM"]}
+    ],
+    "recurring": [
+      {
+        "signature": "event: Disk info file is invalid",
+        "label": "Disk info file is invalid",
+        "occurrences": 2,
+        "incidents": ["INC-01", "INC-02"],
+        "first_seen": "2026-01-01 10:00:00",
+        "last_seen": "2026-01-01 14:00:00",
+        "services": ["nova-api", "nova-compute"],
+        "origin_services": ["nova-compute"],
+        "error_codes": ["InvalidDiskInfo"],
+        "worst_severity": "High",
+        "recommended_action": "Check the image cache disk and run the image cache cleanup."
+      }
+    ],
+    "incidents": [
+      {
+        "incident_id": "INC-01",
+        "title": "Disk / image cache problem – VM abc12345-0000",
+        "start": "2026-01-01 10:00:00",
+        "end": "2026-01-01 10:05:00",
+        "findings": ["F-01", "F-02"],
+        "services": ["nova-api", "nova-compute"],
+        "vms": ["abc12345-0000"],
+        "requests_linked": 2,
+        "events_linked": 30,
+        "service_chain": ["nova-api", "nova-compute"],
+        "origin_service": "nova-compute",
+        "root_is_problem_line": true,
+        "root_cause_candidate": {
+          "time": "2026-01-01 10:00:05",
+          "service": "nova-compute",
+          "level": "ERROR",
+          "event": "Disk info file is invalid",
+          "message": "Disk info file is invalid: qemu-img failed"
+        },
+        "severity": "High",
+        "severity_score": 90,
+        "status": "confirmed incident",
+        "recommended_action": "Check the image cache disk and run the image cache cleanup.",
+        "immediate_action": "Free disk space and run image cache cleanup on nova-compute.",
+        "immediate_action_safety": {"requires_human_approval": true},
+        "typical_recovery_min": 10,
+        "impact": {"vms_affected": 1, "requests_affected": 2, "error_lines": 4, "warning_lines": 2, "duration_s": 300},
+        "context": {
+          "hosts": ["node-1"],
+          "hosts_basis": "named in the incident's log lines",
+          "environment": ["openstack"],
+          "version": ["2.1"],
+          "services": {"nova-compute": {"role": "compute", "depends_on": ["nova-api"]}}
+        },
+        "cross_service": true,
+        "error_codes": ["InvalidDiskInfo"],
+        "signature": "event: Disk info file is invalid",
+        "sequence": [
+          {"id": "F-01", "service": "nova-api", "start": "2026-01-01 10:00:00", "lag_s": null},
+          {"id": "F-02", "service": "nova-compute", "start": "2026-01-01 10:03:00", "lag_s": 180.0}
+        ],
+        "service_order": [
+          {"service": "nova-api", "first_seen": "2026-01-01 10:00:00"},
+          {"service": "nova-compute", "first_seen": "2026-01-01 10:03:00"}
+        ],
+        "timeline": []
+      }
+    ]
+  },
+  "predictions": {
+    "entities": [
+      {
+        "entity_id": "abc12345-0000",
+        "risk": "High",
+        "risk_pct": 84,
+        "reason": "longest gap between two events (s): 34.6 (normal ≈ 13.1)",
+        "services": "nova-compute",
+        "source": "abnormal",
+        "predicted_at": "2026-01-01 09:59:30",
+        "lead_time_s": 29.5,
+        "early_events": 12,
+        "total_events": 40,
+        "in_training": false
+      }
+    ],
+    "service_risk": [
+      {"service": "nova-compute", "risk": "High", "points": 75, "why": ["a confirmed incident in this period"], "findings": 2},
+      {"service": "nova-api", "risk": "Medium", "points": 25, "why": ["1 finding(s) in the last 6 h"], "findings": 1}
+    ],
+    "resources": [
+      {"host": "node-1", "source": "abnormal", "service": "nova-compute", "metric": "disk_used_pct", "label": "Disk used (%)", "latest_pct": 88.0, "peak_pct": 90.0, "status": "saturated", "reports": 10, "last_report": "2026-01-01 10:04:00"}
+    ],
+    "forecasts": [
+      {
+        "source": "abnormal",
+        "service": "nova-compute",
+        "metric": "problem_lines",
+        "label": "warning + error lines",
+        "current": 16.0,
+        "normal": 6.0,
+        "threshold": 20.0,
+        "slope_per_hour": 4.36,
+        "r2": 0.99,
+        "eta_hours": 0.92,
+        "status": "will cross within horizon"
+      }
+    ],
+    "pre_alert_windows": {
+      "nova-compute": {"total": 5, "last_hour": 4},
+      "nova-api": {"total": 1, "last_hour": 0}
+    },
+    "counts": {"High": 1, "Medium": 0, "Low": 10},
+    "validation": {
+      "evaluated_on": "11 entities outside the training runs",
+      "labelled_failures": 1,
+      "predicted_high": 1,
+      "failures_predicted_high": 1,
+      "precision_high": 1.0,
+      "recall_high": 1.0,
+      "failure_ranks": [1],
+      "median_lead_time_s": 29.5
+    }
+  },
+  "advisor": {
+    "summary": {"recommendations": 1, "p1": 1, "p2": 0, "p3": 0},
+    "recommendations": [
+      {
+        "id": "R-01",
+        "priority": "P1",
+        "urgency": "act now",
+        "title": "Recurring problem (2x): Disk info file is invalid",
+        "action": "Check the image cache disk and run the image cache cleanup.",
+        "immediate_action": "Free disk space and run image cache cleanup on nova-compute.",
+        "requires_human_approval": true,
+        "caution": "Deletes data: make sure the files are not in use by a running VM and keep a backup.",
+        "expected_benefit": "Frees disk space so new VMs can spawn and instance disks can be read again.",
+        "expected_recovery": {"minutes": 10, "basis": "playbook estimate"},
+        "explanation": {
+          "observed": ["Disk info file is invalid occurred 2 times."],
+          "correlated": ["INC-01 linked nova-api -> nova-compute. Correlation does not prove causation."],
+          "possible_explanations": ["Image cache disk saturation (not confirmed)."],
+          "predicted": ["Predicted High risk on nova-compute."]
+        },
+        "impact": {"vms_affected": 1, "services": ["nova-api", "nova-compute"]},
+        "checks": ["Free space on _base"],
+        "why": "The same problem was found in 2 incidents (INC-01, INC-02) between 2026-01-01 10:00:00 and 2026-01-01 14:00:00.",
+        "evidence": ["Disk info file is invalid: qemu-img failed"],
+        "based_on": ["INC-01", "F-01"],
+        "confidence": 0.84,
+        "facts": {}
+      }
+    ],
+    "sample_answers": [
+      {"question": "What should I fix first?", "answer": "- **R-01 (P1)** Recurring problem (2x): Disk info file is invalid."}
+    ]
+  }
+}
