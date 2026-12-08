@@ -476,7 +476,8 @@ with tab_inc:
                     st.write(f["explanation"])
                     st.markdown(f"**Recommended action:** {f['recommended_action']}")
                     if f.get("immediate_action"):
-                        st.markdown(f"**Next best action:** {f['immediate_action']}"
+                        appr = (f.get("immediate_action_safety") or {}).get("requires_human_approval")
+                        st.markdown(f"**Next best action{' (⚠ needs human approval)' if appr else ''}:** {f['immediate_action']}"
                                     + (f" (typically ~{f['typical_recovery_min']} min, playbook estimate)"
                                        if f.get("typical_recovery_min") else ""))
                     if f.get("checks"):
@@ -543,6 +544,7 @@ with tab_corr:
                                 f"**{rc_label}:** {rc.get('time', '')} · {rc.get('service', '')} · "
                                 f"{rc.get('level', '')} · {rc.get('message', '')[:200]}  \n"
                                 f"**Recommended action:** {inc['recommended_action']}")
+                    st.caption("Correlation does not prove causation; the root-cause line is a candidate, not proven.")
                     st.caption(f"Findings: {', '.join(inc['findings'])} · {inc['requests_linked']} requests and "
                                f"{inc['events_linked']:,} events linked"
                                + (f" · error codes: {', '.join(inc['error_codes'])}" if inc.get("error_codes") else ""))
@@ -552,7 +554,8 @@ with tab_corr:
                                     f"request(s) · {imp.get('error_lines', 0)} error / {imp.get('warning_lines', 0)} "
                                     f"warning lines · lasted {imp.get('duration_s', 0)} s")
                     if inc.get("immediate_action"):
-                        st.markdown(f"**Next best action:** {inc['immediate_action']}"
+                        appr = (inc.get("immediate_action_safety") or {}).get("requires_human_approval")
+                        st.markdown(f"**Next best action{' (⚠ needs human approval)' if appr else ''}:** {inc['immediate_action']}"
                                     + (f" (typically ~{inc['typical_recovery_min']} min, playbook estimate)"
                                        if inc.get("typical_recovery_min") else ""))
                     if ctx:
@@ -648,13 +651,32 @@ with tab_adv:
             c[0].metric("Act now (P1)", sm.get("p1", 0))
             c[1].metric("Act today (P2)", sm.get("p2", 0))
             c[2].metric("Watch (P3)", sm.get("p3", 0))
+            n_appr = sum(bool(r.get("requires_human_approval")) for r in recs)
+            if n_appr:
+                st.caption(f"⚠ {n_appr} next best action(s) change a running system (restart, clean up, reset, scale …) "
+                           "and need human approval; read-only checks never do.")
             for r in recs:
                 icon = {"P1": "🔴", "P2": "🟠", "P3": "🟡"}.get(r["priority"], "⚪")
-                with st.expander(f"{icon} {r['id']} · {r['priority']} ({r['urgency']}) · {r['title']}"):
-                    st.markdown(f"**Do:** {r['action']}")
+                badge = " · ⚠ approval" if r.get("requires_human_approval") else ""
+                with st.expander(f"{icon} {r['id']} · {r['priority']} ({r['urgency']}) · {r['title']}{badge}"):
+                    st.markdown(f"**Do (read-only checks, no approval needed):** {r['action']}")
                     if r.get("immediate_action"):
-                        st.markdown(f"**Next best action:** {r['immediate_action']}")
+                        if r.get("requires_human_approval"):
+                            st.warning(f"**Next best action – ⚠ needs human approval:** {r['immediate_action']}")
+                            if r.get("caution"):
+                                st.caption(f"Caution: {r['caution']}")
+                        else:
+                            st.markdown(f"**Next best action:** {r['immediate_action']}")
+                    if r.get("expected_benefit"):
+                        st.markdown(f"**Expected benefit:** {r['expected_benefit']} *(playbook statement, not measured)*")
                     st.markdown(f"**Why:** {r['why']}")
+                    ex = r.get("explanation") or {}
+                    labels = [("observed", "Observed"), ("correlated", "Correlated"),
+                              ("possible_explanations", "Possible explanation (not confirmed)"),
+                              ("predicted", "Predicted (estimate)")]
+                    parts = [f"**{lab}:** " + " ".join(ex[k]) for k, lab in labels if ex.get(k)]
+                    if parts:
+                        st.markdown("  \n".join(parts))
                     imp, er = r.get("impact") or {}, r.get("expected_recovery") or {}
                     if imp:
                         st.markdown("**Impact:** " + " · ".join(f"{k.replace('_', ' ')}: "
@@ -674,7 +696,8 @@ with tab_adv:
         modes = ["Agent – the LLM chooses which tools to call (Groq)", "Single answer – LLM words the facts",
                  "Facts only – no LLM"]
         mode = st.radio("Mode", modes, index=0, horizontal=True)
-        st.caption("More examples: why is CPU high? · is disk full on nova-compute? · why is latency high?")
+        st.caption("More examples: why is CPU high? · is disk full on nova-compute? · which hosts are affected? · "
+                   "what evidence supports the prediction for VM a445709b?")
         if st.button("Ask", type="primary") and q.strip():
             from agents import advisor
             with st.spinner("The Advisor is looking up the facts ..."):

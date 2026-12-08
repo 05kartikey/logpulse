@@ -22,7 +22,8 @@ For every anomaly episode it builds a FACT SHEET containing only values the dete
                 insufficient evidence no log lines could be attached
   confidence    0.3 + 0.1 per detector (max 3) + 0.2 if failure lines + 0.15 x severity/100 (max 0.95)
   action        from the playbook below (OpenStack-aware, generic fallback), with concrete checks, plus the
-                next best action (a direct fix: restart, clean up, scale, reset) and a typical recovery time
+                next best action (a direct fix: restart, clean up, scale, reset) and a typical recovery time; a
+                next best action that changes a running system always requires human approval (agents/actions.py)
 The explanation is written only from the fact sheet, so the Evidence Verification Agent can check it.
 Labels are never used.
 
@@ -38,6 +39,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from agents.actions import safety
 from agents.io_utils import PATHS, load_df
 
 PROC = Path(PATHS["logs"]).parent
@@ -296,6 +298,7 @@ def run(state: dict | None = None) -> dict:
             "explanation": expl, "recommended_action": action, "checks": checks,
             "immediate_action": IMMEDIATE.get(category, (None, None))[0],
             "typical_recovery_min": IMMEDIATE.get(category, (None, None))[1],
+            "immediate_action_safety": safety(IMMEDIATE.get(category, (None, None))[0], category),
             "evidence": evidence[:5], "facts": facts, "wording_source": "deterministic"})
 
     order = {"confirmed incident": 0, "detected anomaly": 1, "insufficient evidence": 2}

@@ -37,6 +37,7 @@ import re
 import sys
 from pathlib import Path
 
+from agents.actions import safety
 from agents.io_utils import PATHS, ROOT
 
 PROC = Path(PATHS["logs"]).parent
@@ -84,6 +85,15 @@ def _impact_text(imp: dict | None) -> str:
             f"warning lines, lasted {imp['duration_s']} s.")
 
 
+def structured(observed=None, correlated=None, possible=None, predicted=None) -> dict:
+    """Keep what was SEEN, what was LINKED, what MIGHT explain it and what is FORECAST apart (Person 3's rule)."""
+    corr = list(correlated or [])
+    if corr:
+        corr.append("Correlation does not prove causation.")
+    return {"observed": list(observed or []), "correlated": corr, "possible_explanations": list(possible or []),
+            "predicted": list(predicted or [])}
+
+
 # ------------------------------------------------------------------ 1. prioritised recommendations
 def recommendations(F: dict, limit: int = 12) -> list[dict]:
     recs: list[dict] = []
@@ -112,6 +122,12 @@ def recommendations(F: dict, limit: int = 12) -> list[dict]:
                        "error_lines": sum(i.get("impact", {}).get("error_lines", 0) for i in incs)},
             "expected_recovery": expected_recovery(lead.get("category"), list(incidents.values()), findings,
                                                    lead.get("typical_recovery_min")),
+            "explanation": structured(
+                observed=[f"The same problem was found in {r['occurrences']} incidents between {r['first_seen'][:19]} and "
+                          f"{r['last_seen'][:19]}."] + ([f"Error codes: {', '.join(r['error_codes'])}."] if r.get("error_codes") else []),
+                correlated=[f"All start in {', '.join(r.get('origin_services') or r['services'])}."],
+                possible=[f"Possible explanation (not confirmed): the pattern matches '{lead.get('category')}' in the playbook."]
+                if lead.get("category") else []),
             "evidence": ev, "based_on": r["incidents"] + fids[:6], "confidence": max(
                 (findings[f]["confidence"] for f in fids if f in findings), default=0.5),
             "facts": {"recurring": r, "incidents": [{k: i.get(k) for k in ("incident_id", "start", "origin_service")}
@@ -131,6 +147,16 @@ def recommendations(F: dict, limit: int = 12) -> list[dict]:
                          "impact": (inc or {}).get("impact"),
                          "expected_recovery": expected_recovery(f.get("category"), list(incidents.values()), findings,
                                                                 f.get("typical_recovery_min")),
+                         "explanation": structured(
+                             observed=[f"{f['facts'].get('reason', '')}." if f.get("facts") else f["explanation"]],
+                             correlated=[f"Correlated as {inc['incident_id']}: {' -> '.join(inc['service_chain'])}, origin "
+                                         f"{inc['origin_service']}."] if inc and inc.get("service_chain") else [],
+                             possible=([f"Root-cause candidate (not proven): {inc['root_cause_candidate']['message'][:160]}"]
+                                       if inc and inc.get("root_cause_candidate") and inc.get("root_is_problem_line") else [])
+                             + [f"Possible explanation (not confirmed): the pattern matches '{f.get('category')}' in the playbook."],
+                             predicted=[f"{p['risk']} failure risk from its early events ({p['risk_pct']}/100) – an estimate, "
+                                        f"not a certain failure."
+                                        for p in F["predictions"].get("entities", []) if p["entity_id"] == f.get("entity_id")][:1]),
                          "why": why, "evidence": f.get("evidence", [])[:3],
                          "based_on": [f["finding_id"]] + ([inc["incident_id"]] if inc else []),
                          "confidence": f["confidence"], "facts": f.get("facts", {}) | (
@@ -143,6 +169,10 @@ def recommendations(F: dict, limit: int = 12) -> list[dict]:
                          "action": f"Prioritise {s['service']}: work through its open findings and watch the signals "
                                    f"listed under 'why' until they return to normal.",
                          "checks": s["why"], "why": f"Risk points {s['points']}/100: " + "; ".join(s["why"]) + ".",
+                         "explanation": structured(
+                             observed=[w for w in s["why"] if not w.startswith("forecast")],
+                             predicted=[f"{s['risk']} risk for the next period ({s['points']}/100 points) – an estimate."]
+                             + [w + " (forecast)" for w in s["why"] if w.startswith("forecast")]),
                          "immediate_action": None, "impact": None,
                          "expected_recovery": {"minutes": None, "basis": "depends on the findings above"},
                          "evidence": [], "based_on": [s["service"]], "confidence": round(min(0.9, 0.4 + s["points"] / 200), 2),
@@ -153,6 +183,10 @@ def recommendations(F: dict, limit: int = 12) -> list[dict]:
                      "action": "Inspect this VM now: compare its first events with a normal VM, check the hypervisor and "
                                "image download on its compute node, and be ready to rebuild it.",
                      "checks": ["vm_state / task_state of the VM", "load and disk I/O of its compute node"],
+                     "explanation": structured(
+                         observed=[f"Its first {e['early_events']} events: {e['reason']}."],
+                         predicted=[f"High failure risk ({e['risk_pct']}/100) at {e['predicted_at'][:19]} – an estimate, not "
+                                    f"a certain failure."]),
                      "immediate_action": "Rebuild the VM or move it to another host before it fails.",
                      "impact": {"vms_affected": 1}, "expected_recovery": {"minutes": 10, "basis":
                                                                          "typical time from the playbook (estimate, not measured)"},
@@ -161,6 +195,10 @@ def recommendations(F: dict, limit: int = 12) -> list[dict]:
                      "evidence": [], "based_on": [e["entity_id"]], "confidence": round(min(0.9, 0.5 + e["risk_pct"] / 250), 2),
                      "facts": e})
 
+    for r in recs:  # approval, caution and expected benefit of the next best action (agents/actions.py)
+        cat = (r.get("facts") or {}).get("category") if isinstance(r.get("facts"), dict) else None
+        cat = cat or next((f.get("category") for f in F["findings"] if f.get("finding_id") in r.get("based_on", [])), None)
+        r.update(safety(r.get("immediate_action"), cat))
     order = {"P1": 0, "P2": 1, "P3": 2}
     recs.sort(key=lambda r: (order[r["priority"]], -r["confidence"]))
     for n, r in enumerate(recs[:limit], 1):
@@ -174,7 +212,9 @@ INTENTS = [("why", r"\bwhy\b|cause|root|reason|explain|what happened|fail"),
            ("action", r"what (should|to|can)|\bdo\b|fix|recommend|action|next step|resolve|first"),
            ("risk", r"risk|predict|likely|will .*fail|next|forecast|at risk"),
            ("recurring", r"recurr|again|repeat|keeps|same problem|pattern"),
-           ("health", r"health|status|overview|summary|how (is|are)|overall")]
+           ("health", r"health|status|overview|summary|how (is|are)|overall"),
+           ("hosts", r"\bhosts?\b|\bnodes?\b|machine|server|where"),
+           ("evidence", r"evidence|support|proof|prove|based on|why do you think")]
 # a metric word anywhere ("why is CPU high?") adds the "metric" intent, see understand()
 
 
@@ -233,6 +273,45 @@ def metric_facts(name: str, F: dict, service: str | None = None) -> dict:
     return out
 
 
+def hosts_facts(F: dict) -> list[dict]:
+    """Which hosts are affected: from the incidents' context and the hosts' resource reports."""
+    by: dict = {}
+    for i in F["correlation"].get("incidents", []):
+        ctx = i.get("context") or {}
+        for h in ctx.get("hosts", []):
+            if h == "not in logs":
+                continue
+            d = by.setdefault(h, {"host": h, "incidents": [], "basis": ctx.get("hosts_basis", ""), "resources": []})
+            d["incidents"].append(i["incident_id"])
+    for r in F["predictions"].get("resources", []):
+        if r.get("host"):
+            d = by.setdefault(r["host"], {"host": r["host"], "incidents": [], "basis": "resource reports", "resources": []})
+            d["resources"].append(f"{r['label']} {r['latest_pct']}% ({r['status']}, {r['source']} run)")
+    return list(by.values()) or [{"host": "not in logs", "incidents": [], "basis": "no host names in these logs",
+                                  "resources": []}]
+
+
+def evidence_facts(scope: dict, F: dict) -> list[dict]:
+    """What supports a prediction: the early-event features, the finding's evidence lines, the incident timeline."""
+    vms = scope["vms"] or [e["entity_id"] for e in F["predictions"].get("entities", [])
+                           if e["risk"] == "High" and not e.get("in_training")][:1]
+    out = []
+    for vm in vms:
+        p = next((e for e in F["predictions"].get("entities", []) if e["entity_id"] == vm), None)
+        f = next((x for x in F["findings"] if x.get("entity_id") == vm), None)
+        i = next((x for x in F["correlation"].get("incidents", []) if vm in x.get("vms", [])), None)
+        out.append({"vm": vm, "prediction": p and {k: p[k] for k in ("risk", "risk_pct", "reason", "predicted_at",
+                                                                       "early_events", "lead_time_s")},
+                    "finding_evidence": (f or {}).get("evidence", [])[:3],
+                    "timeline": [f"{t['time'][:19]} {t['service']} {t['level']}: {t['message'][:140]}"
+                                 for t in (i or {}).get("timeline", [])[:5]]})
+    for svc in scope["services"]:
+        r = next((x for x in F["predictions"].get("service_risk", []) if x["service"] == svc), None)
+        if r:
+            out.append({"service": svc, "risk": r["risk"], "points": r["points"], "signals": r["why"]})
+    return out
+
+
 def gather(scope: dict, F: dict) -> dict:
     facts: dict = {}
     incidents = F["correlation"].get("incidents", [])
@@ -263,9 +342,14 @@ def gather(scope: dict, F: dict) -> dict:
             "status": next((r for r in F["report"].get("services", []) if r["service"] == s), None),
             "top_findings": [{k: f.get(k) for k in ("finding_id", "title", "severity", "status", "recommended_action")}
                              for f in F["findings"] if s in str(f["service"]) and not f.get("is_benign_noise")][:3]})
+    if "hosts" in scope["intents"]:
+        facts["hosts"] = hosts_facts(F)
+    if "evidence" in scope["intents"]:
+        facts["evidence_for"] = evidence_facts(scope, F)
     for m in scope.get("metrics", []):
         facts.setdefault("metrics", []).append(metric_facts(m, F, scope["services"][0] if scope["services"] else None))
-    if not any(scope[k] for k in ("vms", "incidents", "findings", "services", "metrics")):
+    if not any(scope[k] for k in ("vms", "incidents", "findings", "services", "metrics")) and \
+            not {"hosts", "evidence"} & set(scope["intents"]):
         if "risk" in scope["intents"]:
             facts["service_risk"] = F["predictions"].get("service_risk", [])
             facts["high_risk_vms"] = [e for e in F["predictions"].get("entities", []) if e["risk"] == "High"
@@ -292,20 +376,28 @@ def grounded_answer(scope: dict, facts: dict) -> str:
         out.append(f"**VM {v['vm']}**")
         f, p, i = v["finding"], v["prediction"], v["incident"]
         if f:
-            out.append(f"- Why: {f['explanation']}")
+            out.append(f"- **Observed:** {f['explanation']}")
         if p:
-            out.append(f"- Prediction: {p['risk']} risk ({p['risk_pct']}/100) from its first {p['early_events']} events at "
-                       f"{p['predicted_at'][:19]}, {p['lead_time_s']} s before its last event – {p['reason']}.")
+            out.append(f"- **Predicted (estimate, not certain):** {p['risk']} risk ({p['risk_pct']}/100) from its first "
+                       f"{p['early_events']} events at {p['predicted_at'][:19]}, {p['lead_time_s']} s before its last event – "
+                       f"{p['reason']}.")
         if i:
             rc = i.get("root_cause_candidate") or {}
-            first = "first problem line" if i.get("root_is_problem_line") else "first related event (no warning or error line)"
-            out.append(f"- Correlated as {i['incident_id']}: {' -> '.join(i['service_chain'])}; origin {i['origin_service']}"
+            first = "root-cause candidate (not proven)" if i.get("root_is_problem_line") else \
+                "first related event (no warning or error line)"
+            out.append(f"- **Correlated (does not prove cause):** {i['incident_id']}: {' -> '.join(i['service_chain'])}; "
+                       f"origin {i['origin_service']}"
                        + (f"; {first} at {rc.get('time', '')[:19]}: {rc.get('message', '')[:160]}" if rc else "") + ".")
+        if f and f.get("title"):
+            cat = f["title"].split(" – ")[0]
+            out.append(f"- **Possible explanation (not confirmed):** the pattern matches '{cat}' in the playbook.")
         act = (f or {}).get("recommended_action") or (i or {}).get("recommended_action")
         if act:
             out.append(f"- What to do: {act}")
         if (f or {}).get("immediate_action"):
-            out.append(f"- Next best action: {f['immediate_action']}")
+            sf = safety(f["immediate_action"])
+            out.append(f"- Next best action{' ⚠ needs human approval' if sf['requires_human_approval'] else ''}: "
+                       f"{f['immediate_action']}" + (f" Caution: {sf['caution']}" if sf["caution"] else ""))
         if (i or {}).get("impact"):
             out.append(f"- {_impact_text(i['impact'])}")
         if f and f.get("checks"):
@@ -318,10 +410,14 @@ def grounded_answer(scope: dict, facts: dict) -> str:
         out += [f"**{i['incident_id']} – {i['title']}** ({i['severity']}, {i['status']})",
                 f"- Chain: {' -> '.join(i['service_chain'])}; origin {i['origin_service']}; "
                 f"{i['requests_linked']} requests and {i['events_linked']} events linked.",
-                f"- {rc_label} at {rc.get('time', '')[:19]} on {rc.get('service', '')}: {rc.get('message', '')[:200]}",
+                f"- {rc_label}{' (not proven)' if i.get('root_is_problem_line', True) else ''} at {rc.get('time', '')[:19]} "
+                f"on {rc.get('service', '')}: {rc.get('message', '')[:200]}",
+                "- Correlation does not prove causation.",
                 f"- What to do: {i['recommended_action']}"]
         if i.get("immediate_action"):
-            out.append(f"- Next best action: {i['immediate_action']}"
+            sf = safety(i["immediate_action"])
+            out.append(f"- Next best action{' ⚠ needs human approval' if sf['requires_human_approval'] else ''}: "
+                       f"{i['immediate_action']}" + (f" Caution: {sf['caution']}" if sf["caution"] else "")
                        + (f" (typically about {i['typical_recovery_min']} min – playbook estimate)"
                           if i.get("typical_recovery_min") else ""))
         if i.get("impact"):
@@ -339,6 +435,22 @@ def grounded_answer(scope: dict, facts: dict) -> str:
                    + (f" ({r.get('points')}/100) – " + "; ".join(r.get("why", [])) if r else "") + ".")
         for f in s["top_findings"]:
             out.append(f"- {f['finding_id']} {f['title']} ({f['severity']}, {f['status']}): {f['recommended_action']}")
+    for h in facts.get("hosts", []):
+        out.append(f"- **Host {h['host']}** ({h['basis']})"
+                   + (f": incidents {', '.join(h['incidents'][:8])}" if h["incidents"] else "")
+                   + (f"; {'; '.join(h['resources'][:3])}" if h["resources"] else "") + ".")
+    for e in facts.get("evidence_for", []):
+        if e.get("vm"):
+            p = e.get("prediction") or {}
+            out.append(f"**Evidence for VM {e['vm']}**")
+            if p:
+                out.append(f"- **Predicted (estimate):** {p['risk']} risk ({p['risk_pct']}/100) at {str(p['predicted_at'])[:19]}, "
+                           f"from its first {p['early_events']} events.")
+                out.append(f"- **Observed in those events:** {p['reason']}.")
+            out += [f"- Log line: `{x[:180]}`" for x in e.get("finding_evidence", [])]
+            out += [f"- Timeline: `{x}`" for x in e.get("timeline", [])[:3]]
+        elif e.get("service"):
+            out.append(f"- **{e['service']}**: {e['risk']} risk ({e['points']}/100) because " + "; ".join(e["signals"]) + ".")
     for m in facts.get("metrics", []):
         out.append(f"**{m['metric'].capitalize()}**")
         for r in m.get("resources", []):
@@ -367,8 +479,10 @@ def grounded_answer(scope: dict, facts: dict) -> str:
                    f"{r['first_seen'][:19]} to {r['last_seen'][:19]}, origin {', '.join(r.get('origin_services') or r['services'])}.")
     for r in facts.get("recommendations", []):
         er = r.get("expected_recovery") or {}
+        sf = safety(r.get("immediate_action"))
         out.append(f"- **{r['id']} ({r['priority']})** {r['title']}: {r['action']}"
-                   + (f" Next best action: {r['immediate_action']}" if r.get("immediate_action") else "")
+                   + (f" Next best action{' (⚠ needs human approval)' if sf['requires_human_approval'] else ''}: "
+                      f"{r['immediate_action']}" if r.get("immediate_action") else "")
                    + f" Why: {r['why']}"
                    + (f" Expected recovery: about {er['minutes']} min ({er['basis']})." if er.get("minutes") else ""))
     if facts.get("health"):
@@ -485,7 +599,19 @@ def _tool_metric(F, metric: str = "", service: str = "", **_):
     return metric_facts(m, F, service or None)
 
 
+def _tool_hosts(F, **_):
+    return {"hosts": hosts_facts(F)}
+
+
+def _tool_evidence(F, vm_id: str = "", service: str = "", **_):
+    scope = understand(f"{vm_id} {service}", F)
+    return {"evidence_for": evidence_facts(scope, F)}
+
+
 TOOLS = {
+    "get_hosts": (_tool_hosts, "Which hosts are affected: incidents per host and their resource use.", {}),
+    "get_evidence": (_tool_evidence, "The evidence behind a prediction: early-event features, log lines, timeline.",
+                     {"vm_id": {"type": "string"}, "service": {"type": "string"}}),
     "get_overview": (_tool_overview, "System health, headline, key findings and detection accuracy.", {}),
     "get_recommendations": (_tool_recommendations, "Prioritised actions (P1 act now, P2 today, P3 watch) with why, "
                             "next best action, impact and expected recovery.", {"limit": {"type": "integer"}}),
@@ -501,13 +627,15 @@ TOOLS = {
                    {"metric": {"type": "string", "description": "cpu, memory, disk, latency, errors, warnings or volume"},
                     "service": {"type": "string"}}),
 }
+REQUIRED = {"get_vm": ["vm_id"], "get_incident": ["incident_id"], "get_service": ["service"], "get_metric": ["metric"]}
 TOOL_SPECS = [{"type": "function", "function": {
-    "name": n, "description": d, "parameters": {"type": "object", "properties": props,
-                                                "required": [k for k in props if k in ("vm_id", "incident_id", "service", "metric")
-                                                             and n != "get_metric" or k == "metric"]}}}
+    "name": n, "description": d,
+    "parameters": {"type": "object", "properties": props, "required": REQUIRED.get(n, [])}}}
     for n, (_, d, props) in TOOLS.items()]
 
 AGENT_SYSTEM = """You are LogPulse's SRE advisor. Use the tools to look up facts about the system before answering;
+keep what was observed, what is correlated (correlation does not prove cause), possible explanations (not confirmed)
+and predictions (estimates) clearly apart; say when an action needs human approval;
 call as many tools as you need (for example get_vm and then get_incident). Answer in at most 150 words, as Markdown
 bullets: what happened / why, and the concrete next action. Use ONLY facts returned by the tools; copy numbers, ids and
 timestamps exactly. If the tools do not answer the question, say so."""

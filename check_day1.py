@@ -131,6 +131,10 @@ def main() -> int:
         check("Advisor answers a question from the facts", len(res["answer"]) > 20, res["engine"])
         res = answer("why is CPU high?", use_llm=False)
         check("Advisor answers a metric question", "metric" in res["scope"]["intents"], res["answer"][:60])
+        check("Risky actions need human approval; explanations keep observed / correlated / possible / predicted apart",
+              any(r.get("requires_human_approval") for r in recs) and all("explanation" in r for r in recs)
+              and all(not r.get("requires_human_approval") or r.get("caution") for r in recs),
+              f"{sum(bool(r.get('requires_human_approval')) for r in recs)} actions need approval")
         check("Recommendations have next best action, impact and expected recovery",
               all("expected_recovery" in r for r in recs) and any(r.get("immediate_action") for r in recs))
     except Exception as e:

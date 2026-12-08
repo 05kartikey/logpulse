@@ -175,3 +175,31 @@ def test_pairwise_score_related_and_recurrence():
     c = dict(a, id="C", start="2026-01-02 10:00:00", end="2026-01-02 10:01:00", request_ids=["r9"])
     assert correlate_pair(a, b)["relationship"] == "incident" and correlate_pair(a, b)["score"] >= 0.6
     assert correlate_pair(a, c)["relationship"] == "recurrence"          # same event types, a day apart
+
+
+# ---------------------------------------------------------------- merged from Person 3's Advisor package
+def test_risky_actions_need_human_approval_read_only_do_not():
+    from agents.actions import safety
+    assert safety("Restart or fail over the identity service")["requires_human_approval"] is True
+    assert safety("Free disk space: remove unused base images, then restart nova-compute")["caution"].count(".") >= 2
+    assert safety("Check the identity service endpoint")["requires_human_approval"] is False
+    assert safety("Rebuild the VM", "Unusual VM behaviour")["expected_benefit"]
+
+
+def test_recommendations_keep_observed_correlated_possible_predicted_apart():
+    from agents.advisor import recommendations
+    r = recommendations(fixture("advisor_facts.json"))[0]
+    ex = r["explanation"]
+    assert set(ex) == {"observed", "correlated", "possible_explanations", "predicted"}
+    assert all("not confirmed" in p or "not proven" in p for p in ex["possible_explanations"])
+    assert not ex["correlated"] or ex["correlated"][-1] == "Correlation does not prove causation."
+    assert "requires_human_approval" in r and "expected_benefit" in r
+
+
+def test_hosts_and_evidence_questions():
+    from agents.advisor import answer
+    F = fixture("advisor_facts.json")
+    F["correlation"]["incidents"][0]["context"] = {"hosts": ["node-7"], "hosts_basis": "named in the incident's log lines"}
+    assert "node-7" in answer("which hosts are affected?", use_llm=False, F=F)["answer"]
+    r = answer("what evidence supports the prediction for VM abc12345?", use_llm=False, F=F)
+    assert "Predicted (estimate" in r["answer"] and "34.6" in r["answer"]

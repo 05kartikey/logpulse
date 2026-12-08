@@ -396,6 +396,7 @@ def run(state: dict | None = None) -> dict:
             "recommended_action": lead["recommended_action"], "cross_service": len(services) > 1,
             "category": lead["category"], "error_codes": codes, "signature": sig, "sequence": sequence(g),
             "immediate_action": lead.get("immediate_action"), "typical_recovery_min": lead.get("typical_recovery_min"),
+            "immediate_action_safety": lead.get("immediate_action_safety"),
             "service_order": [{"service": k, "first_seen": str(v)[:23]} for k, v in first_by_service.items()],
             "context": enrich(ev, services, logs, hosts_by, deps),
             "impact": impact(g, ev),
